@@ -1,0 +1,41 @@
+id = "base"
+
+[[plugins]]
+id = "core-tools"
+plugin = "wcx.core"
+
+[[plugins]]
+id = "llm-provider"
+plugin = "wcx.llm"
+
+[[plugins]]
+id = "provider-directory"
+plugin = "wcx.provider-directory"
+
+[[plugins]]
+id = "provider-catalog"
+plugin = "wcx.provider-catalog"
+
+[[plugins]]
+id = "provider-chat-probe"
+plugin = "wcx.provider-chat-probe"
+
+[[plugins]]
+id = "interaction"
+plugin = "wcx.interaction"
+
+[[plugins]]
+id = "policy"
+plugin = "wcx.policy"
+
+[[plugins]]
+id = "context"
+plugin = "wcx.context"
+
+[[plugins]]
+id = "memory"
+plugin = "wcx.memory"
+
+[[plugins]]
+id = "compaction"
+plugin = "wcx.compaction"

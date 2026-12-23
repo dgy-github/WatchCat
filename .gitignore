@@ -1,0 +1,33 @@
+# Rust & Tauri build outputs
+/rust/target/
+/rust/target-*/
+/rust/gui/dist/
+/rust/gui/node_modules/
+/rust/gui/src-tauri/target/
+/rust/gui/src-tauri/target-*/
+**/*.rs.bk
+
+# Secrets & local credentials
+.env
+.env.*
+*.pem
+*.key
+id_rsa*
+credentials*
+*secret*
+*.token
+
+# WatchCat local runtime state
+.watchcat/
+.wcx/
+.worktrees/
+
+# Scratch & OS files
+_*.py
+_*.ps1
+*.log
+*.swp
+.DS_Store
+Thumbs.db
+.idea/
+tmp/

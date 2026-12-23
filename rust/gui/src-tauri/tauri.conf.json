@@ -1,0 +1,57 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "WatchCat",
+  "version": "0.1.0",
+  "identifier": "dev.watchcat.gui",
+  "build": {
+    "frontendDist": "../dist",
+    "devUrl": "http://localhost:5179",
+    "beforeDevCommand": "npm run dev",
+    "beforeBuildCommand": "npm run build"
+  },
+  "app": {
+    "windows": [
+      {
+        "title": "WatchCat",
+        "width": 1000,
+        "height": 740,
+        "minWidth": 640,
+        "minHeight": 480,
+        "zoomHotkeysEnabled": true
+      }
+    ],
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["nsis"],
+    "publisher": "dgy-github",
+    "homepage": "https://github.com/dgy-github/WatchCat",
+    "license": "MIT",
+    "category": "DeveloperTool",
+    "shortDescription": "WatchCat — a local-first personal agent desktop.",
+    "longDescription": "WatchCat wraps the WatchCat Rust agent loop, workspace tools, approvals, checkpoints, and runtime settings in a Windows desktop app.",
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/icon.ico"
+    ],
+    "windows": {
+      "allowDowngrades": false,
+      "webviewInstallMode": {
+        "type": "downloadBootstrapper",
+        "silent": true
+      },
+      "nsis": {
+        "installerIcon": "icons/icon.ico",
+        "installMode": "currentUser",
+        "languages": ["English", "SimpChinese"],
+        "displayLanguageSelector": true,
+        "compression": "lzma",
+        "startMenuFolder": "WatchCat"
+      }
+    }
+  }
+}

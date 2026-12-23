@@ -1,0 +1,55 @@
+[package]
+name = "wcx-gui"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.96"
+license = "MIT"
+
+# Standalone workspace: keeps the heavy Tauri dep tree out of the main
+# `rust/` workspace (so `cargo test` there stays lean). Depends on the wcx
+# crates by path across the workspace boundary.
+[workspace]
+
+# Desktop-only: rlib only. The cdylib/staticlib crate-types (Tauri's mobile
+# template) make the GNU/mingw linker overflow its export-ordinal table
+# ("export ordinal too large") on this windows-gnu toolchain; the .exe links
+# statically and exports nothing, so plain `lib` is correct here.
+[lib]
+name = "wcx_gui_lib"
+crate-type = ["lib"]
+
+[build-dependencies]
+tauri-build = { version = "=2.4.0", default-features = false, features = [] }
+
+[dependencies]
+tauri = { version = "=2.8.0", default-features = false, features = ["wry"] }
+tauri-plugin-dialog = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt", "time", "macros", "sync"] }
+async-trait = "0.1"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
+base64 = "0.22"
+sha2 = "0.10"
+
+wcx-config = { path = "../../crates/wcx-config" }
+wcx-sandbox = { path = "../../crates/wcx-sandbox" }
+wcx-core = { path = "../../crates/wcx-core" }
+wcx-protocol = { path = "../../crates/wcx-protocol" }
+wcx-thread-store = { path = "../../crates/wcx-thread-store" }
+wcx-app-server = { path = "../../crates/wcx-app-server" }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_JobObjects", "Win32_System_Threading"] }
+
+[profile.release]
+strip = false
+lto = false
+opt-level = "s"
+codegen-units = 16
+
+[profile.release.build-override]
+opt-level = 0
+codegen-units = 16
+debug = true
+strip = false

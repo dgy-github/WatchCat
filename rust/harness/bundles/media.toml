@@ -1,0 +1,19 @@
+id = "media"
+
+[[plugins]]
+id = "mcp"
+plugin = "wcx.mcp"
+[plugins.config]
+enabled = false
+
+[[plugins]]
+id = "attachment"
+plugin = "wcx.attachment"
+
+[[plugins]]
+id = "media"
+plugin = "wcx.media"
+
+[[plugins]]
+id = "cost-telemetry"
+plugin = "wcx.cost-telemetry"

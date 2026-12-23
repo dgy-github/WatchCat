@@ -1,0 +1,31 @@
+[package]
+name = "wcx-tools"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+wcx-sandbox = { path = "../wcx-sandbox" }
+tokio = { version = "1", features = ["process", "time", "io-util", "rt", "macros", "fs"] }
+portable-pty = "0.9.0"
+encoding_rs = "0.8"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_System_JobObjects",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Threading",
+    "Win32_System_Pipes",
+    "Win32_System_Com",
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Security_Isolation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Registry",
+    "Win32_UI_Shell",
+] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["process", "time", "io-util", "rt", "rt-multi-thread", "macros"] }

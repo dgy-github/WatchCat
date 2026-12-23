@@ -1,0 +1,23 @@
+[package]
+name = "wcx-cli"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "wcx"
+path = "src/main.rs"
+
+[dependencies]
+wcx-config = { path = "../wcx-config" }
+wcx-provider = { path = "../wcx-provider" }
+wcx-sandbox = { path = "../wcx-sandbox" }
+wcx-core = { path = "../wcx-core" }
+wcx-tools = { path = "../wcx-tools" }
+wcx-app-server = { path = "../wcx-app-server" }
+wcx-protocol = { path = "../wcx-protocol" }
+wcx-thread-store = { path = "../wcx-thread-store" }
+serde_json = "1"
+tokio = { version = "1", features = ["rt", "time", "macros"] }
+async-trait = "0.1"
