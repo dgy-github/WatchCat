@@ -321,8 +321,8 @@ pub trait ComputerController {
 | **Phase 2** | `TriggerGate`、File/Mail/Calendar 连接器、`stage_draft`、`wcx daemon`、GUI 收件箱与巡检面板 | ✅ 已完成 (`4525257`) | GUI 构建与协议校验通过；`TriggerWake` 具备 Schema + 执行层双重拦截 |
 | **Phase 3A** | **Agent Mail 远程闭环**：`[agent_mail]` 配置、QQ 邮箱 IMAP 增量收信 + SPF/白名单校验 + SMTP 同线程回邮 + `[WCX-DRAFT:id]` 回邮审批 | ✅ 已完成 (`0480562`) | 手机发信可触发本地任务并收到成品回邮；名单外发件人 0 进入模型；无邮件死循环 |
 | **Phase 3B** | **全局个人画像 & 三层记忆 & 动态阀门**：`~/.watchcat/profile.toml`、`memory_global.sqlite`、`DeliveryPosture` 接入运行时、PA 分类词表 | ✅ 已完成 (`a814a68` / `71a320b`) | 显式画像优先覆盖；隐式习惯 `<3` 次绝不晋升；全 11 crate CI 绿灯通过 |
-| **Phase 4A** | **Browser Use（CDP）控制器**：独立 Profile、域名策略、观察绑定、防重复提交、下载隔离、证据截图 | ✅ 已完成 (本轮) | 人工模拟页面跳转/弹窗时 100% 拒绝盲点；支付/OAuth 页自动暂停转 `L1`；`TriggerWake` 禁用 `browser_act` |
-| **Phase 4B** | **Computer Use（Windows UIA）控制器 + P0-2 Recon Pass**：原生控件树操作、物理键鼠抢占、黑名单窗口拦截、Orchestrator 预探路 | 🔜 下一阶段 | 触发物理鼠标/键盘后毫秒级暂停；焦点切换/审批过期 100% 拒绝执行；完成后必附硬证据 |
+| **Phase 4A** | **Browser Use（CDP）控制器**：独立 Profile、域名策略、观察绑定、防重复提交、下载隔离、证据截图 | ✅ 已完成 (`b07902b` / `551de33`) | 人工模拟页面跳转/弹窗时 100% 拒绝盲点；支付/OAuth 页自动暂停转 `L1`；`TriggerWake` 禁用 `browser_act`；CI 全绿 |
+| **Phase 4B** | **Computer Use（Windows UIA）控制器 + P0-2 Recon Pass**：原生控件树操作、物理键鼠抢占、黑名单窗口拦截、Orchestrator 预探路 | ✅ 已完成 (本轮) | 触发物理鼠标/键盘后毫秒级暂停；焦点切换/审批过期 100% 拒绝执行；完成后必附硬证据；`Orchestrator` 具备只读预探路 |
 
 ---
 

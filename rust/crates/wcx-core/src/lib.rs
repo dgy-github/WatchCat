@@ -16,6 +16,7 @@ pub mod browser_controller;
 pub mod browser_tools;
 pub mod checkpoint;
 pub mod computer_controller;
+pub mod computer_tools;
 pub mod context_retrieval;
 pub mod context_store;
 pub mod context_trace;
@@ -86,6 +87,9 @@ pub use computer_controller::{
     DesktopExecutionOutcome, DesktopObservation, GuardedComputerController, InputActivitySnapshot,
     PhysicalInputMonitor, UiaElementRef, Win32PhysicalInputMonitor, WindowsComputerController,
 };
+pub use computer_tools::{
+    computer_tools, ComputerActTool, ComputerObserveTool, ComputerToolService,
+};
 pub use context_retrieval::{
     ContextRetriever, Layer as ContextLayer, RetrievalContextProvider, RetrievalResult,
     RetrievedNote,
@@ -138,9 +142,9 @@ pub use wcx_provider::model_catalog::resolve_context_capacity;
 pub use wcx_provider::preset_catalog;
 pub use wcx_provider::{parse_catalog_models, DiscoveredProviderModel};
 pub use orchestrator::{
-    AgentCallResult, AgentRunner, Complexity, CompositionCheck, Orchestrator, OrchestratorConfig,
-    OrchestratorControl, OrchestratorEvent, OrchestratorOutcome, OrchestratorStage,
-    OrchestratorTelemetry, Tier,
+    build_workspace_recon_summary, AgentCallResult, AgentRunner, Complexity, CompositionCheck,
+    Orchestrator, OrchestratorConfig, OrchestratorControl, OrchestratorEvent, OrchestratorOutcome,
+    OrchestratorStage, OrchestratorTelemetry, Tier,
 };
 pub use orchestrator_runner::{HarnessAgentRunner, HarnessRunnerEvent};
 pub use outcome::{

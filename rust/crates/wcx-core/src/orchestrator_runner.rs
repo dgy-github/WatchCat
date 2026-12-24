@@ -697,6 +697,10 @@ impl AgentRunner for HarnessAgentRunner {
             verification: Some(result),
         })
     }
+
+    async fn recon(&self, task: &str) -> Option<String> {
+        crate::orchestrator::build_workspace_recon_summary(&self.cfg.workspace, task)
+    }
 }
 
 impl HarnessAgentRunner {

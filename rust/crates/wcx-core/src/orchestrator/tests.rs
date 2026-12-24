@@ -595,3 +595,74 @@ fn verdict_uses_the_leading_pass_or_fail() {
     assert!(!verdict_passed("Looks mostly fine but tests FAIL\nBEST:1"));
     assert!(verdict_passed("Looks fine\nBEST:1"));
 }
+
+#[tokio::test]
+async fn orchestrator_injects_optional_recon_summary_into_plan_prompt() {
+    struct ReconRunner {
+        recon: Option<String>,
+        captured_plan_task: RefCell<Option<String>>,
+    }
+
+    #[async_trait(?Send)]
+    impl AgentRunner for ReconRunner {
+        async fn run(&self, _tier: Tier, system: &str, task: &str) -> String {
+            if system == CLASSIFY_SYS {
+                "medium".into()
+            } else if system == PLAN_SYS {
+                self.captured_plan_task.replace(Some(task.to_string()));
+                "1. inspect parser.rs".into()
+            } else if system == VERIFY_SYS {
+                "PASS\nBEST:1".into()
+            } else {
+                "done".into()
+            }
+        }
+
+        async fn recon(&self, _task: &str) -> Option<String> {
+            self.recon.clone()
+        }
+    }
+
+    let with_recon = ReconRunner {
+        recon: Some("Manifests: Cargo.toml\nTask-matched paths: src/parser.rs".into()),
+        captured_plan_task: RefCell::new(None),
+    };
+    let orch = Orchestrator::new(&with_recon, OrchestratorConfig::default());
+    let out = orch.handle("fix parser bug").await;
+    assert!(out.verify_passed);
+    let plan_input = with_recon.captured_plan_task.borrow().clone().unwrap();
+    assert!(plan_input.contains("[Workspace Recon Summary — Read-Only Anchors]:"));
+    assert!(plan_input.contains("src/parser.rs"));
+
+    let without_recon = ReconRunner {
+        recon: None,
+        captured_plan_task: RefCell::new(None),
+    };
+    let orch_plain = Orchestrator::new(&without_recon, OrchestratorConfig::default());
+    orch_plain.handle("fix parser bug").await;
+    assert_eq!(
+        without_recon.captured_plan_task.borrow().as_deref(),
+        Some("fix parser bug")
+    );
+}
+
+#[test]
+fn build_workspace_recon_summary_skips_noise_and_highlights_matches() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::write(root.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(root.join("src/parser.rs"), "pub fn parse() {}\n").unwrap();
+    std::fs::create_dir_all(root.join("target/debug")).unwrap();
+    std::fs::write(root.join("target/debug/noise.bin"), "x").unwrap();
+    std::fs::create_dir_all(root.join("node_modules/pkg")).unwrap();
+    std::fs::write(root.join("node_modules/pkg/index.js"), "x").unwrap();
+    std::fs::create_dir_all(root.join(".git/objects")).unwrap();
+
+    let summary = build_workspace_recon_summary(root, "fix parser error").unwrap();
+    assert!(summary.contains("Manifests: Cargo.toml"), "{summary}");
+    assert!(summary.contains("Task-matched paths: src/parser.rs"), "{summary}");
+    assert!(!summary.contains("target/"), "{summary}");
+    assert!(!summary.contains("node_modules/"), "{summary}");
+    assert!(!summary.contains(".git/"), "{summary}");
+}

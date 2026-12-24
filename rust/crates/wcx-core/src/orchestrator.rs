@@ -39,7 +39,8 @@ pub use types::*;
 mod support;
 use support::*;
 pub use support::{
-    CLASSIFY_SYS, COMPOSE_VERIFY_SYS, DECOMPOSE_SYS, PLAN_SYS, VERIFY_SYS, WORKER_SYS,
+    build_workspace_recon_summary, CLASSIFY_SYS, COMPOSE_VERIFY_SYS, DECOMPOSE_SYS, PLAN_SYS,
+    VERIFY_SYS, WORKER_SYS,
 };
 
 /// Drives the tiered node graph over an [`AgentRunner`].
@@ -281,9 +282,22 @@ impl<'a> Orchestrator<'a> {
         verify_tier: Tier,
         n_workers: usize,
     ) -> OrchestratorOutcome {
+        let recon = self.runner.recon(task).await;
+        if self.is_cancelled() {
+            return self.cancelled_outcome(complexity, None, vec![]);
+        }
+        if recon.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+            self.emit_stage(
+                OrchestratorStage::Plan,
+                Some(Tier::Main),
+                "只读预探路获取工作区锚点",
+            );
+        }
         self.emit_stage(OrchestratorStage::Plan, Some(Tier::Main), "生成执行计划");
         let plan_sys = self.sys_prompt("plan_sys", PLAN_SYS);
-        let plan = self.reason_node(Tier::Main, plan_sys, task).await;
+        let plan = self
+            .reason_node(Tier::Main, plan_sys, &build_plan_task(task, recon.as_deref()))
+            .await;
         if self.is_cancelled() {
             return self.cancelled_outcome(complexity, Some(plan), vec![]);
         }
@@ -566,13 +580,26 @@ impl<'a> Orchestrator<'a> {
         &self,
         task: &str,
     ) -> Result<(String, Vec<String>), OrchestratorOutcome> {
+        let recon = self.runner.recon(task).await;
+        if self.is_cancelled() {
+            return Err(self.cancelled_outcome(Complexity::High, None, vec![]));
+        }
+        if recon.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+            self.emit_stage(
+                OrchestratorStage::Plan,
+                Some(Tier::Main),
+                "只读预探路获取工作区锚点",
+            );
+        }
         self.emit_stage(
             OrchestratorStage::Plan,
             Some(Tier::Main),
             "为高风险任务生成计划",
         );
         let plan_sys = self.sys_prompt("plan_sys", PLAN_SYS);
-        let plan = self.reason_node(Tier::Main, plan_sys, task).await;
+        let plan = self
+            .reason_node(Tier::Main, plan_sys, &build_plan_task(task, recon.as_deref()))
+            .await;
         if self.is_cancelled() {
             return Err(self.cancelled_outcome(Complexity::High, Some(plan), vec![]));
         }

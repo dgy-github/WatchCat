@@ -99,6 +99,13 @@ pub trait AgentRunner {
         }
     }
 
+    /// Optional lightweight read-only reconnaissance pass run before `Plan` /
+    /// `Decompose` (P0-2). Returns `None` by default so unit-test runners keep
+    /// existing call graphs untouched.
+    async fn recon(&self, _task: &str) -> Option<String> {
+        None
+    }
+
     async fn promote_worker(&self, _idx: usize) -> Result<(), String> {
         Ok(())
     }

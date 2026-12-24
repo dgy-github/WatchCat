@@ -100,6 +100,128 @@ pub(super) fn build_worker_task(
     value
 }
 
+pub(super) fn build_plan_task(task: &str, recon: Option<&str>) -> String {
+    match recon.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(summary) => {
+            format!("{task}\n\n[Workspace Recon Summary — Read-Only Anchors]:\n{summary}")
+        }
+        None => task.to_string(),
+    }
+}
+
+/// Strictly read-only, bounded workspace skeleton + task-matching file anchors
+/// used by `Orchestrator` before `PLAN_SYS` (P0-2) so planning does not guess
+/// file paths blindly.
+pub fn build_workspace_recon_summary(workspace: &std::path::Path, task: &str) -> Option<String> {
+    const MAX_ENTRIES: usize = 80;
+    const MAX_CHARS: usize = 3_500;
+    const SKIP_DIRS: &[&str] = &[
+        ".git",
+        "target",
+        "node_modules",
+        ".wcx",
+        "dist",
+        ".venv",
+        "__pycache__",
+    ];
+    const MANIFESTS: &[&str] = &[
+        "Cargo.toml",
+        "package.json",
+        "pyproject.toml",
+        "go.mod",
+        "README.md",
+        "Makefile",
+    ];
+
+    if !workspace.is_dir() {
+        return None;
+    }
+
+    let mut entries: Vec<String> = Vec::new();
+    let mut manifests: Vec<String> = Vec::new();
+    let task_lower = task.to_lowercase();
+    let tokens: Vec<String> = task_lower
+        .split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-')
+        .filter(|t| t.chars().count() >= 3)
+        .map(str::to_string)
+        .collect();
+    let mut matches: Vec<String> = Vec::new();
+
+    fn walk(
+        root: &std::path::Path,
+        dir: &std::path::Path,
+        depth: usize,
+        entries: &mut Vec<String>,
+        manifests: &mut Vec<String>,
+        matches: &mut Vec<String>,
+        tokens: &[String],
+    ) {
+        if depth > 2 || entries.len() >= MAX_ENTRIES {
+            return;
+        }
+        let Ok(read) = std::fs::read_dir(dir) else {
+            return;
+        };
+        let mut children: Vec<_> = read.flatten().collect();
+        children.sort_by_key(|e| e.file_name());
+        for entry in children {
+            if entries.len() >= MAX_ENTRIES {
+                break;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let path = entry.path();
+            let is_dir = path.is_dir();
+            if is_dir && SKIP_DIRS.iter().any(|s| *s == name) {
+                continue;
+            }
+            let rel = path
+                .strip_prefix(root)
+                .map(|p| p.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_else(|_| name.clone());
+            if depth == 0 && !is_dir && MANIFESTS.iter().any(|m| *m == name) {
+                manifests.push(rel.clone());
+            }
+            let rel_lower = rel.to_lowercase();
+            if !tokens.is_empty() && tokens.iter().any(|t| rel_lower.contains(t)) {
+                matches.push(rel.clone());
+            }
+            entries.push(if is_dir { format!("{rel}/") } else { rel });
+            if is_dir && depth < 2 {
+                walk(root, &path, depth + 1, entries, manifests, matches, tokens);
+            }
+        }
+    }
+
+    walk(
+        workspace,
+        workspace,
+        0,
+        &mut entries,
+        &mut manifests,
+        &mut matches,
+        &tokens,
+    );
+    if entries.is_empty() {
+        return None;
+    }
+
+    let mut sections = Vec::new();
+    if !manifests.is_empty() {
+        sections.push(format!("Manifests: {}", manifests.join(", ")));
+    }
+    if !matches.is_empty() {
+        matches.truncate(20);
+        sections.push(format!("Task-matched paths: {}", matches.join(", ")));
+    }
+    sections.push(format!("Tree (depth <= 2):\n{}", entries.join("\n")));
+    let mut joined = sections.join("\n");
+    if joined.chars().count() > MAX_CHARS {
+        joined = joined.chars().take(MAX_CHARS).collect();
+        joined.push_str("\n...[truncated]");
+    }
+    Some(joined)
+}
+
 pub(super) fn build_decompose_task(task: &str, plan: &str) -> String {
     format!("Task:\n{task}\n\nPlan:\n{plan}")
 }

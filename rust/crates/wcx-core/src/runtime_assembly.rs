@@ -152,6 +152,13 @@ impl ConfiguredHarnessRuntime {
                 }
             }
         }
+        if tools.ctx.computer_service.is_some() {
+            for tool in crate::computer_tools::computer_tools() {
+                if tools.get(tool.name()).is_none() {
+                    tools.register(tool);
+                }
+            }
+        }
         install_llm_provider_factory(&mut tools, self.cfg.clone(), self.model.clone());
         Ok(tools)
     }
@@ -249,6 +256,23 @@ impl ConfiguredHarnessRuntime {
                     eprintln!("[watchcat] warning: browser controller disabled: {err}");
                 }
             }
+        }
+        if self.cfg.computer.enabled {
+            let global_dir = crate::personal_profile::default_global_watchcat_dir();
+            let policy = crate::computer_controller::ComputerPolicy::from_config(
+                &self.cfg.computer,
+                &global_dir,
+            );
+            let adapter =
+                crate::computer_controller::WindowsComputerController::new(policy.clone());
+            let guarded = Rc::new(
+                crate::computer_controller::GuardedComputerController::new(
+                    adapter,
+                    crate::computer_controller::Win32PhysicalInputMonitor,
+                    policy,
+                ),
+            );
+            context = context.with_computer_service(guarded);
         }
         if let Some(grants) = bindings.grants {
             context = context.with_session_grants(grants);
