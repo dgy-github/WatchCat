@@ -1,0 +1,100 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      build_installer:
+        type: boolean
+        default: false
+        description: "Build Windows NSIS installer (.exe) and upload artifact"
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  gui-and-protocol:
+    name: GUI & Protocol Check
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: rust/gui
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: rust/gui/package-lock.json
+      - run: npm ci
+      - run: npm run test:protocol
+      - run: npm run build
+      - run: node --test src/lib/motion.test.mjs
+
+  rust-workspace:
+    name: Rust Workspace Tests (Windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust -> target
+      - name: Run workspace tests
+        run: cargo test --manifest-path rust/Cargo.toml --workspace
+
+  tauri-backend:
+    name: Tauri Backend Tests (Windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: rust/gui/package-lock.json
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust/gui/src-tauri -> target
+      - name: Build frontend dist for tauri-build
+        working-directory: rust/gui
+        run: |
+          npm ci
+          npm run build
+      - name: Run Tauri backend tests
+        run: cargo test --manifest-path rust/gui/src-tauri/Cargo.toml
+
+  installer-windows:
+    name: Build Windows NSIS Installer
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.build_installer }}
+    needs: [gui-and-protocol, rust-workspace, tauri-backend]
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: rust/gui/package-lock.json
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust/gui/src-tauri -> target
+      - name: Install GUI dependencies and build NSIS installer
+        working-directory: rust/gui
+        run: |
+          npm ci
+          npm run tauri:installer
+      - name: Upload NSIS installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: watchcat-windows-nsis-installer
+          path: rust/gui/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe
+          if-no-files-found: error
