@@ -81,3 +81,17 @@ routing = "shadow"
 # denied_domains = []                  # always takes precedence over allowed_domains
 # sensitive_url_patterns = []          # extra substrings that trigger L1 human takeover
 # action_timeout_ms = 15000
+
+# Controlled Computer Use (Windows UI Automation + screenshot evidence).
+# Defaults to enabled = false and require_approval = true (fail-closed).
+# Password managers, UAC, Windows Security, Credential Manager, and
+# high-privilege terminals are blocked by default.
+# [computer]
+# enabled = false
+# evidence_dir = ""                    # default: ~/.watchcat/computer-evidence
+# allowed_processes = []               # empty = allow any non-protected process
+# blocked_processes = []               # extra process names to block
+# blocked_title_patterns = []          # extra window title substrings to block
+# physical_preempt_ms = 2000           # yield immediately if user touched mouse/keyboard within window
+# action_timeout_ms = 15000
+# require_approval = true              # require exact-call approval bound to observation_id

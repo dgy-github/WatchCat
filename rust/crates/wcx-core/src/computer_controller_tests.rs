@@ -1,0 +1,315 @@
+use super::*;
+use std::collections::VecDeque;
+use std::rc::Rc;
+
+struct FakeMonitor {
+    snap: Rc<Cell<InputActivitySnapshot>>,
+}
+
+impl PhysicalInputMonitor for FakeMonitor {
+    fn snapshot(&self) -> InputActivitySnapshot {
+        self.snap.get()
+    }
+}
+
+struct FakeDesktop {
+    observe_queue: RefCell<VecDeque<DesktopObservation>>,
+    fallback: RefCell<DesktopObservation>,
+    exec_delay_ms: Cell<u64>,
+    executed: RefCell<Vec<DesktopAction>>,
+    return_empty_shot: Cell<bool>,
+}
+
+impl FakeDesktop {
+    fn new(initial: DesktopObservation) -> Self {
+        Self {
+            observe_queue: RefCell::new(VecDeque::new()),
+            fallback: RefCell::new(initial),
+            exec_delay_ms: Cell::new(0),
+            executed: RefCell::new(Vec::new()),
+            return_empty_shot: Cell::new(false),
+        }
+    }
+
+    fn push_observe(&self, obs: DesktopObservation) {
+        self.observe_queue.borrow_mut().push_back(obs);
+    }
+
+    fn executed_count(&self) -> usize {
+        self.executed.borrow().len()
+    }
+}
+
+#[async_trait(?Send)]
+impl ComputerController for FakeDesktop {
+    async fn observe(&self, _target_hwnd: Option<u64>) -> Result<DesktopObservation, String> {
+        if let Some(obs) = self.observe_queue.borrow_mut().pop_front() {
+            self.fallback.replace(obs.clone());
+            return Ok(obs);
+        }
+        Ok(self.fallback.borrow().clone())
+    }
+
+    async fn execute(&self, action: DesktopAction) -> Result<DesktopObservation, String> {
+        let delay = self.exec_delay_ms.get();
+        if delay > 0 {
+            tokio::time::sleep(Duration::from_millis(delay)).await;
+        }
+        self.executed.borrow_mut().push(action);
+        let mut obs = if let Some(next) = self.observe_queue.borrow_mut().pop_front() {
+            next
+        } else {
+            self.fallback.borrow().clone()
+        };
+        if self.return_empty_shot.get() {
+            obs.screenshot_path = PathBuf::new();
+        }
+        self.fallback.replace(obs.clone());
+        Ok(obs)
+    }
+}
+
+fn make_desktop_obs(
+    id: &str,
+    hwnd: u64,
+    process_name: &str,
+    title: &str,
+    screen_hash: &str,
+    elements: Vec<UiaElementRef>,
+) -> DesktopObservation {
+    let uia_tree_digest = compute_uia_tree_digest(hwnd, process_name, title, &elements);
+    DesktopObservation {
+        observation_id: id.into(),
+        foreground_hwnd: hwnd,
+        process_name: process_name.into(),
+        window_title: title.into(),
+        uia_tree_digest,
+        screen_hash: screen_hash.into(),
+        elements,
+        screenshot_path: PathBuf::from(format!("{id}.png")),
+        timestamp_ms: 1_798_000_000_000,
+    }
+}
+
+fn sample_uia() -> Vec<UiaElementRef> {
+    vec![UiaElementRef {
+        ref_id: "u1".into(),
+        automation_id: "SaveBtn".into(),
+        control_type: "ControlType.Button".into(),
+        name: "Save".into(),
+        bounds: [10, 20, 90, 50],
+    }]
+}
+
+fn policy(tmp: &Path, require_approval: bool, timeout_ms: u64) -> ComputerPolicy {
+    let cfg = ComputerConfig {
+        enabled: true,
+        physical_preempt_ms: 2_000,
+        action_timeout_ms: timeout_ms,
+        require_approval,
+        ..ComputerConfig::default()
+    };
+    ComputerPolicy::from_config(&cfg, tmp)
+}
+
+#[test]
+fn protected_window_blacklist_blocks_sensitive_apps_and_terminals() {
+    let tmp = tempfile::tempdir().unwrap();
+    let pol = policy(tmp.path(), true, 5_000);
+    assert!(pol.check_window_allowed("notepad.exe", "notes.txt").is_ok());
+    assert!(pol.check_window_allowed("1Password.exe", "Vault").is_err());
+    assert!(pol.check_window_allowed("KeePassXC.exe", "Main.kdbx").is_err());
+    assert!(pol.check_window_allowed("consent.exe", "Prompt").is_err());
+    assert!(pol.check_window_allowed("app.exe", "用户帐户控制").is_err());
+    assert!(pol.check_window_allowed("app.exe", "Windows Security").is_err());
+    assert!(pol.check_window_allowed("app.exe", "凭据管理器").is_err());
+    assert!(pol.check_window_allowed("powershell.exe", "PS").is_err());
+
+    let mut allow_term = pol.clone();
+    allow_term.allowed_processes = vec!["powershell".into()];
+    assert!(allow_term.check_window_allowed("powershell.exe", "PS").is_ok());
+    assert!(allow_term.check_window_allowed("1Password.exe", "Vault").is_err());
+}
+
+#[tokio::test]
+async fn physical_input_preemption_yields_immediately() {
+    let tmp = tempfile::tempdir().unwrap();
+    let snap = Rc::new(Cell::new(InputActivitySnapshot {
+        last_input_tick: 100,
+        idle_ms: 5_000,
+    }));
+    let initial = make_desktop_obs("d1", 42, "notepad.exe", "notes.txt", "h1", sample_uia());
+    let guard = GuardedComputerController::new(
+        FakeDesktop::new(initial.clone()),
+        FakeMonitor { snap: snap.clone() },
+        policy(tmp.path(), false, 5_000),
+    );
+    guard.observe_guarded(None).await.unwrap();
+
+    // Case 1: user recently touched mouse/keyboard (idle < physical_preempt_ms).
+    snap.set(InputActivitySnapshot {
+        last_input_tick: 100,
+        idle_ms: 150,
+    });
+    let err = guard
+        .execute_guarded(
+            DesktopAction::InvokeRef {
+                expected_observation_id: "d1".into(),
+                expected_hwnd: 42,
+                ref_id: "u1".into(),
+            },
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ComputerGuardError::HumanPreempted { .. }));
+    assert_eq!(guard.inner.executed_count(), 0);
+
+    // Case 2: idle recovered, but last_input_tick advanced after observe.
+    snap.set(InputActivitySnapshot {
+        last_input_tick: 999,
+        idle_ms: 10_000,
+    });
+    let err2 = guard
+        .execute_guarded(
+            DesktopAction::InvokeRef {
+                expected_observation_id: "d1".into(),
+                expected_hwnd: 42,
+                ref_id: "u1".into(),
+            },
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err2, ComputerGuardError::HumanPreempted { .. }));
+    assert_eq!(guard.inner.executed_count(), 0);
+}
+
+#[tokio::test]
+async fn focus_drift_and_exact_call_approval_invalidate_stale_tokens() {
+    let tmp = tempfile::tempdir().unwrap();
+    let snap = Rc::new(Cell::new(InputActivitySnapshot {
+        last_input_tick: 100,
+        idle_ms: 10_000,
+    }));
+    let obs1 = make_desktop_obs("d1", 42, "notepad.exe", "notes.txt", "h1", sample_uia());
+    let obs_after = make_desktop_obs("d2", 42, "notepad.exe", "notes.txt *", "h2", sample_uia());
+    let guard = GuardedComputerController::new(
+        FakeDesktop::new(obs1.clone()),
+        FakeMonitor { snap },
+        policy(tmp.path(), true, 5_000),
+    );
+    let observed = guard.observe_guarded(None).await.unwrap();
+    let action = DesktopAction::InvokeRef {
+        expected_observation_id: "d1".into(),
+        expected_hwnd: 42,
+        ref_id: "u1".into(),
+    };
+
+    // Missing approval token -> ApprovalRequired.
+    let err = guard.execute_guarded(action.clone(), None).await.unwrap_err();
+    assert!(matches!(err, ComputerGuardError::ApprovalRequired { .. }));
+    assert_eq!(guard.inner.executed_count(), 0);
+
+    // Valid token, but desktop switches window before approval returns -> ApprovalStale!
+    let token = issue_exact_approval(&action, &observed);
+    let drifted = make_desktop_obs("d-popup", 99, "dialog.exe", "Alert", "h9", sample_uia());
+    guard.inner.push_observe(drifted);
+    let err = guard
+        .execute_guarded(action.clone(), Some(&token))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ComputerGuardError::ApprovalStale { .. }));
+    assert_eq!(guard.inner.executed_count(), 0);
+
+    // Re-observe clean state and issue fresh approval -> succeeds with hard evidence.
+    guard.inner.push_observe(obs1.clone());
+    let obs_fresh = guard.observe_guarded(None).await.unwrap();
+    let token_fresh = issue_exact_approval(&action, &obs_fresh);
+    guard.inner.push_observe(obs1); // live pre-flight matches
+    guard.inner.push_observe(obs_after); // post-action changed
+    let outcome = guard
+        .execute_guarded(action, Some(&token_fresh))
+        .await
+        .unwrap();
+    assert!(outcome.evidence.uia_changed);
+    assert!(outcome.evidence.screen_changed);
+    assert_eq!(guard.inner.executed_count(), 1);
+}
+
+#[tokio::test]
+async fn hotkeys_secrets_timeout_reconciliation_and_missing_evidence_are_enforced() {
+    let tmp = tempfile::tempdir().unwrap();
+    let snap = Rc::new(Cell::new(InputActivitySnapshot {
+        last_input_tick: 100,
+        idle_ms: 10_000,
+    }));
+    let obs1 = make_desktop_obs("d1", 42, "notepad.exe", "notes.txt", "h1", sample_uia());
+    let guard = GuardedComputerController::new(
+        FakeDesktop::new(obs1),
+        FakeMonitor { snap },
+        policy(tmp.path(), false, 500),
+    );
+    guard.observe_guarded(None).await.unwrap();
+
+    // Dangerous hotkey blocked.
+    let err = guard
+        .execute_guarded(
+            DesktopAction::Hotkey {
+                expected_observation_id: "d1".into(),
+                expected_hwnd: 42,
+                keys: vec!["Ctrl".into(), "Alt".into(), "Delete".into()],
+            },
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ComputerGuardError::DangerousHotkeyBlocked { .. }));
+
+    // Secret text blocked.
+    let err = guard
+        .execute_guarded(
+            DesktopAction::SetTextRef {
+                expected_observation_id: "d1".into(),
+                expected_hwnd: 42,
+                ref_id: "u1".into(),
+                text: "password=supersecret".into(),
+            },
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ComputerGuardError::SecretRejected { .. }));
+
+    // Missing screenshot evidence rejected.
+    guard.inner.return_empty_shot.set(true);
+    let err = guard
+        .execute_guarded(
+            DesktopAction::InvokeRef {
+                expected_observation_id: "d1".into(),
+                expected_hwnd: 42,
+                ref_id: "u1".into(),
+            },
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ComputerGuardError::MissingEvidence { .. }));
+    guard.inner.return_empty_shot.set(false);
+
+    // Timeout triggers reconciliation lock.
+    guard.inner.exec_delay_ms.set(900);
+    let err = guard
+        .execute_guarded(
+            DesktopAction::InvokeRef {
+                expected_observation_id: "d1".into(),
+                expected_hwnd: 42,
+                ref_id: "u1".into(),
+            },
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ComputerGuardError::ReconciliationRequired { .. }));
+    assert!(guard.needs_reconciliation());
+}

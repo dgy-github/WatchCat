@@ -845,3 +845,73 @@ action_timeout_ms = 20000
     assert!(bad_timeout.validate().is_err());
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn computer_defaults_fail_closed_parses_toml_and_validates_bounds() {
+    let default_cfg = Config::default();
+    assert!(!default_cfg.computer.enabled);
+    assert!(default_cfg.computer.require_approval);
+    assert_eq!(default_cfg.computer.physical_preempt_ms, 2_000);
+    assert_eq!(default_cfg.computer.action_timeout_ms, 15_000);
+
+    let tmp = unique_temp_dir("wcx_config_test_computer");
+    let nano = tmp.join("nano.toml");
+    write(
+        &nano,
+        r#"
+api_key = "sk-test"
+[computer]
+enabled = true
+allowed_processes = ["Notepad.exe"]
+blocked_processes = ["CustomSecretApp.exe"]
+blocked_title_patterns = ["机密控制台"]
+physical_preempt_ms = 3000
+action_timeout_ms = 20000
+require_approval = true
+"#,
+    );
+    let paths = ConfigPaths {
+        deepseek: tmp.join("nope.toml"),
+        codex: tmp.join("nope-codex.toml"),
+        watchcat: nano,
+    };
+    let cfg = load_config_impl(
+        Overrides {
+            workspace: Some(tmp.clone()),
+            ..Default::default()
+        },
+        &paths,
+        &empty_env(),
+    )
+    .unwrap();
+    cfg.validate().unwrap();
+    assert!(cfg.computer.enabled);
+    assert_eq!(cfg.computer.allowed_processes, vec!["notepad.exe"]);
+    assert_eq!(cfg.computer.blocked_processes, vec!["customsecretapp.exe"]);
+    assert_eq!(cfg.computer.blocked_title_patterns, vec!["机密控制台"]);
+    assert_eq!(cfg.computer.physical_preempt_ms, 3_000);
+    assert_eq!(cfg.computer.action_timeout_ms, 20_000);
+
+    let mut bad_preempt = cfg.clone();
+    bad_preempt.computer.physical_preempt_ms = 50;
+    assert!(bad_preempt.validate().is_err());
+    let mut bad_timeout = cfg.clone();
+    bad_timeout.computer.action_timeout_ms = 100;
+    assert!(bad_timeout.validate().is_err());
+
+    let mut env = empty_env();
+    env.insert("WCX_COMPUTER_ENABLED".into(), "false".into());
+    env.insert("WCX_COMPUTER_REQUIRE_APPROVAL".into(), "false".into());
+    let cfg_env = load_config_impl(
+        Overrides {
+            workspace: Some(tmp.clone()),
+            ..Default::default()
+        },
+        &paths,
+        &env,
+    )
+    .unwrap();
+    assert!(!cfg_env.computer.enabled);
+    assert!(!cfg_env.computer.require_approval);
+    let _ = std::fs::remove_dir_all(&tmp);
+}

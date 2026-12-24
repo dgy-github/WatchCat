@@ -219,6 +219,53 @@ fn is_loopback_host(host: &str) -> bool {
     trimmed.eq_ignore_ascii_case("localhost") || trimmed == "127.0.0.1" || trimmed == "::1"
 }
 
+/// Controlled Computer Use (Windows UI Automation + screenshot) configuration
+/// (`[computer]` in `~/.watchcat/config.toml`).
+///
+/// Defaults to `enabled = false` and `require_approval = true` (fail-closed).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ComputerConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub evidence_dir: Option<PathBuf>,
+    #[serde(default)]
+    pub allowed_processes: Vec<String>,
+    #[serde(default)]
+    pub blocked_processes: Vec<String>,
+    #[serde(default)]
+    pub blocked_title_patterns: Vec<String>,
+    #[serde(default = "default_computer_physical_preempt_ms")]
+    pub physical_preempt_ms: u64,
+    #[serde(default = "default_computer_action_timeout_ms")]
+    pub action_timeout_ms: u64,
+    #[serde(default = "default_true")]
+    pub require_approval: bool,
+}
+
+fn default_computer_physical_preempt_ms() -> u64 {
+    2_000
+}
+
+fn default_computer_action_timeout_ms() -> u64 {
+    15_000
+}
+
+impl Default for ComputerConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            evidence_dir: None,
+            allowed_processes: Vec::new(),
+            blocked_processes: Vec::new(),
+            blocked_title_patterns: Vec::new(),
+            physical_preempt_ms: default_computer_physical_preempt_ms(),
+            action_timeout_ms: default_computer_action_timeout_ms(),
+            require_approval: true,
+        }
+    }
+}
+
 /// Resolved runtime configuration — mirrors the Python `Config` dataclass.
 ///
 /// The API key is never logged or printed; use [`Config::redacted`] for
@@ -301,6 +348,8 @@ pub struct Config {
     pub agent_mail: AgentMailConfig,
     /// Controlled Browser Use (CDP) configuration (`[browser]`).
     pub browser: BrowserConfig,
+    /// Controlled Computer Use (Windows UIA) configuration (`[computer]`).
+    pub computer: ComputerConfig,
     pub hooks: Vec<HookConfig>,
     /// MCP servers loaded from `~/.watchcat/mcp.toml`.
     pub mcp_servers: Vec<McpServerConfig>,
@@ -359,6 +408,7 @@ impl Default for Config {
             os_sandbox: "off".to_string(),
             agent_mail: AgentMailConfig::default(),
             browser: BrowserConfig::default(),
+            computer: ComputerConfig::default(),
             hooks: vec![],
             mcp_servers: vec![],
         }
@@ -495,6 +545,20 @@ impl Config {
                 return Err(ConfigError(format!(
                     "Invalid browser.action_timeout_ms {}; expected 500..=120000.",
                     self.browser.action_timeout_ms
+                )));
+            }
+        }
+        if self.computer.enabled {
+            if !(200..=60_000).contains(&self.computer.physical_preempt_ms) {
+                return Err(ConfigError(format!(
+                    "Invalid computer.physical_preempt_ms {}; expected 200..=60000.",
+                    self.computer.physical_preempt_ms
+                )));
+            }
+            if !(500..=120_000).contains(&self.computer.action_timeout_ms) {
+                return Err(ConfigError(format!(
+                    "Invalid computer.action_timeout_ms {}; expected 500..=120000.",
+                    self.computer.action_timeout_ms
                 )));
             }
         }

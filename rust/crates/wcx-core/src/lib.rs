@@ -15,6 +15,7 @@ pub mod agent_state;
 pub mod browser_controller;
 pub mod browser_tools;
 pub mod checkpoint;
+pub mod computer_controller;
 pub mod context_retrieval;
 pub mod context_store;
 pub mod context_trace;
@@ -79,6 +80,12 @@ pub use browser_tools::{
     browser_tools, BrowserActTool, BrowserDownloadsTool, BrowserObserveTool, BrowserToolService,
 };
 pub use checkpoint::{CheckpointMeta, CheckpointStore, RestoreReport};
+pub use computer_controller::{
+    compute_uia_tree_digest, issue_exact_approval, ActionApprovalToken, ComputerController,
+    ComputerGuardError, ComputerPolicy, DesktopAction, DesktopActionEvidence,
+    DesktopExecutionOutcome, DesktopObservation, GuardedComputerController, InputActivitySnapshot,
+    PhysicalInputMonitor, UiaElementRef, Win32PhysicalInputMonitor, WindowsComputerController,
+};
 pub use context_retrieval::{
     ContextRetriever, Layer as ContextLayer, RetrievalContextProvider, RetrievalResult,
     RetrievedNote,

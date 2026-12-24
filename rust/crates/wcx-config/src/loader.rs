@@ -274,6 +274,72 @@ fn parse_browser(raw: &Table, env: &HashMap<String, String>) -> crate::BrowserCo
     cfg
 }
 
+fn parse_computer(raw: &Table, env: &HashMap<String, String>) -> crate::ComputerConfig {
+    let mut cfg = crate::ComputerConfig::default();
+    if let Some(table) = raw.get("computer").and_then(|v| v.as_table()) {
+        if let Some(enabled) = table.get("enabled").and_then(|v| v.as_bool()) {
+            cfg.enabled = enabled;
+        }
+        if let Some(v) = str_val(table, "evidence_dir").filter(|s| !s.trim().is_empty()) {
+            cfg.evidence_dir = Some(PathBuf::from(v.trim()));
+        }
+        if let Some(arr) = table.get("allowed_processes").and_then(|v| v.as_array()) {
+            cfg.allowed_processes = arr
+                .iter()
+                .filter_map(|item| item.as_str())
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .collect();
+        }
+        if let Some(arr) = table.get("blocked_processes").and_then(|v| v.as_array()) {
+            cfg.blocked_processes = arr
+                .iter()
+                .filter_map(|item| item.as_str())
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .collect();
+        }
+        if let Some(arr) = table
+            .get("blocked_title_patterns")
+            .and_then(|v| v.as_array())
+        {
+            cfg.blocked_title_patterns = arr
+                .iter()
+                .filter_map(|item| item.as_str())
+                .map(|s| s.trim().to_lowercase())
+                .filter(|s| !s.is_empty())
+                .collect();
+        }
+        if let Some(v) = table
+            .get("physical_preempt_ms")
+            .and_then(|v| v.as_integer())
+            .and_then(|n| u64::try_from(n).ok())
+        {
+            cfg.physical_preempt_ms = v;
+        }
+        if let Some(v) = table
+            .get("action_timeout_ms")
+            .and_then(|v| v.as_integer())
+            .and_then(|n| u64::try_from(n).ok())
+        {
+            cfg.action_timeout_ms = v;
+        }
+        if let Some(v) = table.get("require_approval").and_then(|v| v.as_bool()) {
+            cfg.require_approval = v;
+        }
+    }
+    if let Some(v) = env.get("WCX_COMPUTER_ENABLED").filter(|v| !v.is_empty()) {
+        cfg.enabled = as_bool(Some(v.as_str()), cfg.enabled);
+    }
+    if let Some(v) = env
+        .get("WCX_COMPUTER_REQUIRE_APPROVAL")
+        .filter(|v| !v.is_empty())
+    {
+        cfg.require_approval = as_bool(Some(v.as_str()), cfg.require_approval);
+    }
+    cfg
+}
+
 fn parse_hooks(raw: &Table) -> Vec<HookConfig> {
     raw.get("hooks")
         .and_then(|v| v.as_array())
@@ -810,6 +876,7 @@ pub(crate) fn load_config_impl(
             .unwrap_or_else(|| "off".into()),
         agent_mail: parse_agent_mail(&nano_raw, env),
         browser: parse_browser(&nano_raw, env),
+        computer: parse_computer(&nano_raw, env),
         hooks: parse_hooks(&nano_raw),
         mcp_servers: vec![],
     };
