@@ -21,6 +21,7 @@ export const APP_SERVER_PROTOCOL_METHODS = [
   "goalRead",
   "goalCreate",
   "goalEdit",
+  "goalConfigureWake",
   "goalPause",
   "goalResume",
   "goalBlock",

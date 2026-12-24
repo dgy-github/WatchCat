@@ -9,7 +9,7 @@
     models, currentModel, currentProvider, currentProviderName, currentProtocol, routeLabel, routes, header, modelMenuOpen = $bindable(), selectModel, selectRouteModel,
     reasoningEffort, reasoningMenuOpen = $bindable(), reasoningEfforts, selectReasoningEffort, reasoningLabel,
     permissionMode, modeMenuOpen = $bindable(), permissionModes, selectMode, modeIcon, modeLabel,
-    goalView, goalStatusLabel, goalRemainingRounds, goalLoading, goalMenuOpen = $bindable(), pauseGoal, resumeGoal,
+    goalView, goalStatusLabel, goalRemainingRounds, goalLoading, goalMenuOpen = $bindable(), pauseGoal, resumeGoal, openConnectors,
     busy, switching, workspace, needsWorkspace, wsName, chooseWorkspace, turnCount, stepCount,
     tokIn, tokOut, priceIn, priceOut, priceCurrency, cost, fmtTok, currencySymbol, fmtCost,
     queued = $bindable(), attached, isImage, baseName, removeAttachment,
@@ -22,7 +22,7 @@
     permissionMode: string; modeMenuOpen: boolean; permissionModes: MenuOption[];
     selectMode: (id: string) => void; modeIcon: (id: string) => string; modeLabel: (id: string) => string;
     goalView: ProtocolGoalView | null; goalStatusLabel: string; goalRemainingRounds: number; goalLoading: boolean; goalMenuOpen: boolean;
-    pauseGoal: () => void; resumeGoal: () => void;
+    pauseGoal: () => void; resumeGoal: () => void; openConnectors?: () => void;
     busy: boolean; switching: boolean; workspace: string; needsWorkspace: boolean; wsName: string; chooseWorkspace: () => void; turnCount: number; stepCount: number;
     tokIn: number; tokOut: number; priceIn: number; priceOut: number; priceCurrency: "CNY" | "USD"; cost: number;
     fmtTok: (value: number) => string; currencySymbol: (currency: "CNY" | "USD") => string; fmtCost: (value: number) => string;
@@ -91,12 +91,16 @@
             <span>状态：{goalStatusLabel}</span>
             <span>自动续轮：{goalView.activation === "armed" ? "已允许" : "已关闭"}</span>
             <span>剩余上限：{goalRemainingRounds} 轮</span>
+            {#if goalView.goal.maxRoundsPerDay}<span>今日配额：{goalView.goal.roundsStartedToday ?? 0}/{goalView.goal.maxRoundsPerDay} 轮</span>{/if}
             {#if goalView.goal.blockedReason}<span class="goal-blocker">阻塞：{goalView.goal.blockedReason.message}</span>{/if}
             {#if goalView.activation === "armed" && goalView.goal.phase === "active"}
               <button class="goal-action pause" onclick={pauseGoal} disabled={goalLoading}>暂停自动续轮</button>
             {:else if goalView.goal.phase !== "complete" && goalRemainingRounds > 0}
               <p>继续会使用当前模型商，可能产生模型费用。</p>
               <button class="goal-action resume" onclick={resumeGoal} disabled={goalLoading}>确认并继续</button>
+            {/if}
+            {#if openConnectors}
+              <button class="goal-action plain" onclick={() => { goalMenuOpen = false; openConnectors(); }}>配置唤醒策略与连接器…</button>
             {/if}
           </div>
         {/if}

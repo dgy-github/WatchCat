@@ -626,6 +626,7 @@ fn goal_activation_token_cannot_authorize_a_replacement_from_another_server() {
         goal: replacement_ref.clone(),
         round: 1,
         prompt: "must not run".into(),
+        event_digest: None,
     });
     assert!(matches!(
         stale_round,
@@ -652,6 +653,7 @@ fn goal_activation_token_cannot_authorize_a_replacement_from_another_server() {
         goal: replacement_ref,
         round: 1,
         prompt: "must still not run".into(),
+        event_digest: None,
     });
     assert!(matches!(
         disarmed_round,
@@ -693,6 +695,7 @@ fn goal_round_requires_armed_exact_identity_and_claims_the_turn_atomically() {
             goal: goal_ref.clone(),
             round: 1,
             prompt: "continue".into(),
+            event_digest: None,
         })
         .is_err());
     let before = server
@@ -718,6 +721,7 @@ fn goal_round_requires_armed_exact_identity_and_claims_the_turn_atomically() {
             goal: goal_ref,
             round: 1,
             prompt: "Continue the exact durable objective.".into(),
+            event_digest: None,
         })
         .unwrap();
     let ResponsePayload::Goal(Some(started_goal)) = started.response.payload else {

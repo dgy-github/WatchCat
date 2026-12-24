@@ -6,7 +6,7 @@ import {
 
 export type ProtocolThreadItem =
   | { type: "userMessage"; id: string; text: string }
-  | { type: "goalMessage"; id: string; text: string; goalId: string; revision: number; round: number }
+  | { type: "goalMessage"; id: string; text: string; goalId: string; revision: number; round: number; eventDigest?: string }
   | { type: "assistantMessage"; id: string; text: string; model?: string; confirmedModel?: string }
   | { type: "toolCall"; id: string; name: string; arguments: unknown }
   | { type: "toolResult"; id: string; callId: string; output: string; success: boolean }
@@ -27,6 +27,11 @@ export type ProtocolThread = {
   }[];
 };
 
+export type ProtocolGoalWakePolicy =
+  | { mode: "continuous" }
+  | { mode: "schedule"; cronOrWindow: string }
+  | { mode: "eventWatch"; source: string; filter?: string };
+
 export type ProtocolGoalSnapshot = {
   id: string;
   revision: number;
@@ -35,6 +40,11 @@ export type ProtocolGoalSnapshot = {
   blockedReason?: { code: string; message: string };
   maxGoalRounds: number;
   roundsStarted: number;
+  wakePolicy?: ProtocolGoalWakePolicy;
+  maxRoundsPerDay?: number;
+  roundsStartedToday?: number;
+  quotaDayUtc?: string;
+  lastEventDigest?: string;
   createdAt: number;
   updatedAt: number;
 };

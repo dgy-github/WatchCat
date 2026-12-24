@@ -312,3 +312,261 @@ fn emit_safe_error(app: &AppHandle, session_id: &str, message: &str) {
         },
     );
 }
+
+struct UnattendedApprover;
+struct UnattendedQuestioner;
+
+#[async_trait(?Send)]
+impl ApprovalHandler for UnattendedApprover {
+    async fn request(&self, _req: ApprovalRequest) -> ApprovalDecision {
+        ApprovalDecision::Deny
+    }
+}
+
+#[async_trait(?Send)]
+impl UserQuestionHandler for UnattendedQuestioner {
+    async fn request(&self, _request: UserQuestionRequest) -> Option<String> {
+        None
+    }
+}
+
+pub(super) struct TriggeredGoalTurnInput {
+    pub(super) app: AppHandle,
+    pub(super) app_server: Arc<AppServer<JsonThreadStore>>,
+    pub(super) session_grants: GrantRegistry,
+    pub(super) session_id: String,
+    pub(super) workspace: PathBuf,
+    pub(super) cancel: CancelFlag,
+    pub(super) lifecycle: Arc<WorkerLifecycle>,
+    pub(super) expected_goal: GoalRef,
+    pub(super) trigger_event: wcx_protocol::TriggerEvent,
+}
+
+/// Execute at most ONE unattended background round for an admitted `Schedule`
+/// or `EventWatch` [`wcx_protocol::TriggerEvent`] via `reserve_triggered` and
+/// `AgentLoop::run_triggered_goal_round` (stripping mutating external schemas
+/// and denying interactive modals without blocking).
+pub(super) async fn run_triggered(input: TriggeredGoalTurnInput) {
+    let TriggeredGoalTurnInput {
+        app,
+        app_server,
+        session_grants,
+        session_id,
+        workspace,
+        cancel,
+        lifecycle,
+        expected_goal,
+        trigger_event,
+    } = input;
+
+    let Ok(thread_id) = ThreadId::new(session_id.clone()) else {
+        return;
+    };
+    if cancel.load(Ordering::Acquire)
+        || !super::goal_is_armed_for(&app_server, &session_id, &expected_goal)
+    {
+        return;
+    }
+
+    let turn_id = TurnId::new(format!("goal-wake-{}", new_session_id()))
+        .expect("generated triggered goal turn id is non-empty");
+    let reserved = GoalRoundDriver::new(app_server.as_ref()).reserve_triggered(
+        &thread_id,
+        turn_id.clone(),
+        &trigger_event,
+        || durable_checkpoint(app_server.as_ref(), &thread_id),
+    );
+    let (goal, prompt) = match reserved {
+        Ok(wcx_app_server::TriggeredGoalDriveOutcome::Drive(
+            GoalRoundDriveOutcome::Reserved { goal, prompt, .. },
+        )) => (goal, prompt),
+        Ok(wcx_app_server::TriggeredGoalDriveOutcome::Suppressed(_))
+        | Ok(wcx_app_server::TriggeredGoalDriveOutcome::Drive(
+            GoalRoundDriveOutcome::Idle | GoalRoundDriveOutcome::CompetingTurn,
+        )) => return,
+        Ok(wcx_app_server::TriggeredGoalDriveOutcome::Drive(GoalRoundDriveOutcome::Blocked(_))) => {
+            emit(
+                &app,
+                UiEvent::GoalRunStarted {
+                    session_id: session_id.clone(),
+                },
+            );
+            emit(
+                &app,
+                UiEvent::Done {
+                    session_id,
+                    final_text: "长期目标已达到自动巡检总轮次上限。".into(),
+                    stop_reason: "completed".into(),
+                    usage: Value::Null,
+                    task_id: None,
+                },
+            );
+            return;
+        }
+        Err(_) => {
+            emit_safe_error(
+                &app,
+                &session_id,
+                "后台巡检前的持久化检查失败，自动唤醒已关闭。",
+            );
+            return;
+        }
+    };
+
+    emit(
+        &app,
+        UiEvent::GoalRunStarted {
+            session_id: session_id.clone(),
+        },
+    );
+
+    let harness_profile = protocol_thread_profile(&app_server, &session_id);
+    let messages = goal_seed_messages(&app_server, &thread_id, &turn_id);
+    let initial_grants = session_grants
+        .lock()
+        .ok()
+        .and_then(|registry| registry.get(&session_id).cloned())
+        .unwrap_or_default();
+    let grants = Rc::new(RefCell::new(initial_grants));
+    let approver: Rc<dyn ApprovalHandler> = Rc::new(UnattendedApprover);
+    let questioner: Rc<dyn UserQuestionHandler> = Rc::new(UnattendedQuestioner);
+    let built = build_agent(
+        approver,
+        questioner,
+        Some((session_id.clone(), messages)),
+        grants.clone(),
+        workspace,
+        Some(harness_profile),
+        app_server.clone(),
+    )
+    .await;
+    let (mut agent, _, _, _) = match built {
+        Ok(value) => value,
+        Err(_) => {
+            fail_reserved(
+                &app_server,
+                &thread_id,
+                turn_id,
+                &goal,
+                "worker-build-failed",
+            );
+            emit_safe_error(
+                &app,
+                &session_id,
+                "后台巡检执行环境启动失败，自动唤醒已关闭。",
+            );
+            return;
+        }
+    };
+
+    agent.set_event_sink(make_sink(
+        app.clone(),
+        session_id.clone(),
+        Some(app_server.clone()),
+        Some(turn_id.clone()),
+    ));
+    let is_cancelled = || cancel.load(Ordering::Acquire);
+    let round = goal.goal.rounds_started;
+    let result = agent
+        .run_triggered_goal_round(
+            json!(prompt),
+            Some(&is_cancelled),
+            goal.goal.id.clone(),
+            goal.goal.revision,
+            round,
+            trigger_event.event_digest,
+        )
+        .await;
+    let round_estimated_cost = agent.estimated_cost(&result);
+    if let Ok(mut registry) = session_grants.lock() {
+        registry.insert(session_id.clone(), grants.borrow().clone());
+    }
+
+    if cancel.load(Ordering::Acquire)
+        || matches!(result.stop_reason.as_str(), "cancelled" | "canceled")
+    {
+        if lifecycle.accepts_work() {
+            let _ = GoalRoundDriver::new(app_server.as_ref()).cancel_reserved(
+                &thread_id,
+                turn_id,
+                goal_ref(&goal),
+            );
+        } else {
+            let _ = GoalRoundDriver::new(app_server.as_ref()).abort_reserved_on_shutdown(
+                &thread_id,
+                turn_id,
+                goal_ref(&goal),
+            );
+        }
+        emit(
+            &app,
+            UiEvent::Done {
+                session_id,
+                final_text: result.final_text,
+                stop_reason: "cancelled".into(),
+                usage: serde_json::to_value(&result.usage).unwrap_or(Value::Null),
+                task_id: None,
+            },
+        );
+        return;
+    }
+
+    if result.stop_reason != "completed" {
+        fail_reserved(&app_server, &thread_id, turn_id, &goal, "round-failed");
+        emit_safe_error(
+            &app,
+            &session_id,
+            "后台巡检本轮未正常完成，自动唤醒已关闭。",
+        );
+        return;
+    }
+
+    if app_server
+        .dispatch(ClientRequest::ThreadModelContextReplace {
+            thread_id: thread_id.clone(),
+            messages: agent.session.messages.clone(),
+        })
+        .is_err()
+    {
+        fail_reserved(&app_server, &thread_id, turn_id, &goal, "checkpoint-failed");
+        emit_safe_error(
+            &app,
+            &session_id,
+            "后台巡检模型上下文保存失败，自动唤醒已关闭。",
+        );
+        return;
+    }
+
+    if let Ok(outcome) = app_server.dispatch(ClientRequest::TurnComplete {
+        thread_id: thread_id.clone(),
+        turn_id,
+        status: TurnStatus::Completed,
+        error: None,
+        usage: TurnUsage {
+            tokens: result.usage.clone(),
+            estimated_cost: round_estimated_cost.as_ref().map(|(_, cost)| *cost),
+            currency: round_estimated_cost.map(|(currency, _)| currency),
+        },
+    }) {
+        emit_protocol_outcome(&app, &outcome);
+    } else {
+        let _ = app_server.disarm_goal_if_matches(&thread_id, &goal_ref(&goal));
+        emit_safe_error(
+            &app,
+            &session_id,
+            "后台巡检轮次状态保存失败，自动唤醒已关闭。",
+        );
+        return;
+    }
+
+    emit(
+        &app,
+        UiEvent::Done {
+            session_id,
+            final_text: result.final_text,
+            stop_reason: "completed".into(),
+            usage: serde_json::to_value(result.usage).unwrap_or(Value::Null),
+            task_id: None,
+        },
+    );
+}

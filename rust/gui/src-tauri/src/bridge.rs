@@ -517,6 +517,16 @@ pub enum Command {
         thread_id: String,
         goal: GoalRef,
     },
+    /// Execute one unattended background patrol round for an admitted
+    /// `Schedule` or `EventWatch` trigger event.
+    TriggerGoal {
+        thread_id: String,
+        goal: GoalRef,
+        event: wcx_protocol::TriggerEvent,
+    },
+    /// Evaluate due `Schedule` windows and `.wcx/triggers/*.json` dropbox files
+    /// across all currently armed background Goals.
+    WakeDaemonTick,
     Shutdown,
     /// Switch the CC permission mode (plan / default / accept-edits / bypass):
     /// persist it (+ derived sandbox/approval) and rebuild reseeded so the new
@@ -1287,6 +1297,20 @@ impl GoalToolService for GuiGoalToolService {
             goal,
             objective,
             max_goal_rounds,
+        })
+    }
+
+    fn configure_wake(
+        &self,
+        goal: wcx_protocol::GoalRef,
+        wake_policy: wcx_protocol::GoalWakePolicy,
+        max_rounds_per_day: Option<u32>,
+    ) -> Result<wcx_protocol::GoalView, String> {
+        self.dispatch(ClientRequest::GoalConfigureWake {
+            thread_id: self.thread_id.clone(),
+            goal,
+            wake_policy,
+            max_rounds_per_day,
         })
     }
 
@@ -2177,6 +2201,367 @@ fn spawn_goal_worker(
     }
 }
 
+fn is_session_running(running: &RunningSessions, session_id: &str) -> bool {
+    running
+        .lock()
+        .ok()
+        .is_some_and(|sessions| sessions.contains_key(session_id))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_triggered_goal_worker(
+    app: AppHandle,
+    app_server: Arc<AppServer<JsonThreadStore>>,
+    pending: PendingMap,
+    questions: PendingQuestionMap,
+    cancels: CancelRegistry,
+    running: RunningSessions,
+    deferred_prompts: DeferredPrompts,
+    lifecycle: Arc<WorkerLifecycle>,
+    session_grants: GrantRegistry,
+    session_id: String,
+    expected_goal: GoalRef,
+    trigger_event: wcx_protocol::TriggerEvent,
+) {
+    if !goal_is_armed_for(&app_server, &session_id, &expected_goal) {
+        return;
+    }
+    if !lifecycle.accepts_work() {
+        return;
+    }
+    if !claim_session(&running, &session_id, SessionRunKind::Goal) {
+        return;
+    }
+    let workspace = match protocol_thread_workspace(&app_server, &session_id) {
+        Ok(workspace) => workspace,
+        Err(message) => {
+            if let Ok(mut sessions) = running.lock() {
+                sessions.remove(&session_id);
+            }
+            if let Ok(thread_id) = ThreadId::new(session_id.clone()) {
+                let _ = app_server.disarm_goal_if_matches(&thread_id, &expected_goal);
+            }
+            emit(
+                &app,
+                UiEvent::Error {
+                    session_id,
+                    message: format!("后台巡检目标对应的会话不可用，自动唤醒已关闭：{message}"),
+                },
+            );
+            return;
+        }
+    };
+    let cancel: CancelFlag = Arc::new(AtomicBool::new(false));
+    if let Ok(mut registry) = cancels.lock() {
+        registry.insert(session_id.clone(), cancel.clone());
+    }
+    let cleanup_session = session_id.clone();
+    let cleanup_running = running.clone();
+    let cleanup_cancels = cancels.clone();
+    let failure_app = app.clone();
+    let failure_server = app_server.clone();
+    let thread_lifecycle = lifecycle.clone();
+    let expected_goal_for_worker = expected_goal.clone();
+    let spawned = std::thread::Builder::new()
+        .name(format!(
+            "wcx-wake-{}",
+            session_id.chars().take(8).collect::<String>()
+        ))
+        .spawn(move || {
+            let deferred_pending = pending;
+            let deferred_questions = questions;
+            let deferred_cancels = cancels.clone();
+            let deferred_running = running.clone();
+            let deferred_grants = session_grants.clone();
+            let deferred_lifecycle = thread_lifecycle.clone();
+            let deferred_app = app.clone();
+            let deferred_server = app_server.clone();
+            let deferred_session_id = session_id.clone();
+            let finish = || {
+                if let Ok(mut registry) = cancels.lock() {
+                    registry.remove(&session_id);
+                }
+                if let Ok(mut sessions) = running.lock() {
+                    sessions.remove(&session_id);
+                }
+            };
+            let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            else {
+                if let Ok(thread_id) = ThreadId::new(session_id.clone()) {
+                    let _ =
+                        app_server.disarm_goal_if_matches(&thread_id, &expected_goal_for_worker);
+                }
+                emit(
+                    &app,
+                    UiEvent::Error {
+                        session_id: session_id.clone(),
+                        message: "无法创建后台巡检执行线程，自动唤醒已关闭。".into(),
+                    },
+                );
+                finish();
+                return;
+            };
+            runtime.block_on(async {
+                goal_turn::run_triggered(goal_turn::TriggeredGoalTurnInput {
+                    app: app.clone(),
+                    app_server: app_server.clone(),
+                    session_grants: session_grants.clone(),
+                    session_id: session_id.clone(),
+                    workspace: workspace.clone(),
+                    cancel,
+                    lifecycle: thread_lifecycle,
+                    expected_goal: expected_goal_for_worker.clone(),
+                    trigger_event,
+                })
+                .await;
+            });
+            finish();
+            let deferred = deferred_prompts
+                .lock()
+                .ok()
+                .and_then(|mut prompts| prompts.remove(&deferred_session_id));
+            if let Some(prompt) = deferred {
+                emit(
+                    &deferred_app,
+                    UiEvent::HumanTurnStarted {
+                        session_id: deferred_session_id.clone(),
+                    },
+                );
+                let (messages, target_workspace) =
+                    protocol_thread_seed(&deferred_server, &deferred_session_id)
+                        .map(|(messages, stored_workspace)| {
+                            (
+                                messages,
+                                stored_workspace
+                                    .map(PathBuf::from)
+                                    .unwrap_or_else(|| workspace.clone()),
+                            )
+                        })
+                        .unwrap_or_else(|| (Vec::new(), workspace));
+                let profile = protocol_thread_profile(&deferred_server, &deferred_session_id);
+                spawn_turn_worker(
+                    deferred_app,
+                    deferred_server,
+                    deferred_pending,
+                    deferred_questions,
+                    deferred_cancels,
+                    deferred_running,
+                    deferred_prompts.clone(),
+                    deferred_lifecycle,
+                    deferred_grants,
+                    deferred_session_id,
+                    target_workspace,
+                    messages,
+                    prompt.text,
+                    prompt.images,
+                    prompt.execution_mode,
+                    profile,
+                );
+            }
+        });
+    if let Ok(handle) = spawned {
+        lifecycle.track(handle);
+    } else {
+        if let Ok(mut registry) = cleanup_cancels.lock() {
+            registry.remove(&cleanup_session);
+        }
+        if let Ok(mut sessions) = cleanup_running.lock() {
+            sessions.remove(&cleanup_session);
+        }
+        if let Ok(thread_id) = ThreadId::new(cleanup_session.clone()) {
+            let _ = failure_server.disarm_goal_if_matches(&thread_id, &expected_goal);
+        }
+        emit(
+            &failure_app,
+            UiEvent::Error {
+                session_id: cleanup_session,
+                message: "无法启动后台巡检线程，自动唤醒已关闭。".into(),
+            },
+        );
+    }
+}
+
+pub struct ReqwestFeedTransport;
+
+impl wcx_core::FeedTransport for ReqwestFeedTransport {
+    fn fetch_text(&self, url: &str, auth_env: Option<&str>) -> Result<String, String> {
+        let token = match auth_env.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(var_name) => Some(
+                std::env::var(var_name)
+                    .map_err(|_| format!("环境变量 {var_name} 未设置，无法拉取受保护订阅源"))?,
+            ),
+            None => None,
+        };
+        let url = url.to_string();
+        std::thread::spawn(move || -> Result<String, String> {
+            let client = reqwest::blocking::Client::builder()
+                .timeout(std::time::Duration::from_secs(10))
+                .user_agent("WatchCat-PA/0.1")
+                .build()
+                .map_err(|e| format!("初始化 HTTP 客户端失败：{e}"))?;
+            let mut req = client.get(&url);
+            if let Some(secret) = token.filter(|t| !t.trim().is_empty()) {
+                req = req.bearer_auth(secret.trim());
+            }
+            let resp = req
+                .send()
+                .map_err(|e| format!("拉取事件订阅源失败：{e}"))?;
+            if !resp.status().is_success() {
+                return Err(format!("事件订阅源返回 HTTP {}", resp.status()));
+            }
+            resp.text()
+                .map_err(|e| format!("读取事件订阅源响应失败：{e}"))
+        })
+        .join()
+        .map_err(|_| "HTTP 事件订阅源拉取线程异常退出".to_string())?
+    }
+}
+
+static CONNECTOR_POLL_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+
+struct ConnectorPollFlightGuard;
+
+impl Drop for ConnectorPollFlightGuard {
+    fn drop(&mut self) {
+        CONNECTOR_POLL_IN_FLIGHT.store(false, Ordering::Release);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_due_background_goals(
+    app: &AppHandle,
+    app_server: &Arc<AppServer<JsonThreadStore>>,
+    pending: &PendingMap,
+    questions: &PendingQuestionMap,
+    cancels: &CancelRegistry,
+    running: &RunningSessions,
+    deferred_prompts: &DeferredPrompts,
+    lifecycle: &Arc<WorkerLifecycle>,
+    session_grants: &GrantRegistry,
+) {
+    if !lifecycle.accepts_work() {
+        return;
+    }
+    let Ok(due_wakes) = wcx_app_server::plan_due_background_wakes(
+        app_server.as_ref(),
+        app_server.now_millis(),
+        |tid| is_session_running(running, tid.as_str()),
+    ) else {
+        return;
+    };
+    for due in due_wakes {
+        spawn_triggered_goal_worker(
+            app.clone(),
+            app_server.clone(),
+            pending.clone(),
+            questions.clone(),
+            cancels.clone(),
+            running.clone(),
+            deferred_prompts.clone(),
+            lifecycle.clone(),
+            session_grants.clone(),
+            due.thread_id.to_string(),
+            due.goal,
+            due.event,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn maybe_spawn_connector_poll(
+    app: &AppHandle,
+    app_server: &Arc<AppServer<JsonThreadStore>>,
+    pending: &PendingMap,
+    questions: &PendingQuestionMap,
+    cancels: &CancelRegistry,
+    running: &RunningSessions,
+    deferred_prompts: &DeferredPrompts,
+    lifecycle: &Arc<WorkerLifecycle>,
+    session_grants: &GrantRegistry,
+) {
+    if !lifecycle.accepts_work() {
+        return;
+    }
+    let Ok(armed) = app_server.armed_goals() else {
+        return;
+    };
+    let mut workspaces: Vec<PathBuf> = Vec::new();
+    for (_tid, ws, view) in armed {
+        if !matches!(
+            view.goal.wake_policy,
+            wcx_protocol::GoalWakePolicy::EventWatch { .. }
+        ) {
+            continue;
+        }
+        let ws_path = PathBuf::from(&ws);
+        if ws_path.join(".wcx").join("connectors.json").is_file()
+            && !workspaces.iter().any(|existing| existing == &ws_path)
+        {
+            workspaces.push(ws_path);
+        }
+    }
+    if workspaces.is_empty() {
+        return;
+    }
+    if CONNECTOR_POLL_IN_FLIGHT
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    let app = app.clone();
+    let app_server = app_server.clone();
+    let pending = pending.clone();
+    let questions = questions.clone();
+    let cancels = cancels.clone();
+    let running = running.clone();
+    let deferred_prompts = deferred_prompts.clone();
+    let lifecycle_for_thread = lifecycle.clone();
+    let session_grants = session_grants.clone();
+    let spawned = std::thread::Builder::new()
+        .name("wcx-connectors".into())
+        .spawn(move || {
+            let _guard = ConnectorPollFlightGuard;
+            if !lifecycle_for_thread.accepts_work() {
+                return;
+            }
+            let now_ms = app_server.now_millis();
+            let mut emitted_any = false;
+            for ws in &workspaces {
+                if !lifecycle_for_thread.accepts_work() {
+                    return;
+                }
+                if let Ok(report) =
+                    wcx_core::poll_workspace_connectors(ws, now_ms, &ReqwestFeedTransport, false)
+                {
+                    if !report.emitted_events.is_empty() {
+                        emitted_any = true;
+                    }
+                }
+            }
+            if emitted_any && lifecycle_for_thread.accepts_work() {
+                dispatch_due_background_goals(
+                    &app,
+                    &app_server,
+                    &pending,
+                    &questions,
+                    &cancels,
+                    &running,
+                    &deferred_prompts,
+                    &lifecycle_for_thread,
+                    &session_grants,
+                );
+            }
+        });
+    if let Ok(handle) = spawned {
+        lifecycle.track(handle);
+    } else {
+        CONNECTOR_POLL_IN_FLIGHT.store(false, Ordering::Release);
+    }
+}
+
 struct ProtocolTurnGuard {
     app: Option<AppHandle>,
     server: Arc<AppServer<JsonThreadStore>>,
@@ -2456,7 +2841,20 @@ pub fn spawn_worker(startup: WorkerStartup) {
                 }
                 emit_ready(&app, &workspace, &session_id);
 
-                while let Some(cmd) = rx.recv().await {
+                let mut goal_daemon_tick =
+                    tokio::time::interval(std::time::Duration::from_secs(15));
+                goal_daemon_tick
+                    .set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                goal_daemon_tick.tick().await;
+
+                loop {
+                    let cmd = tokio::select! {
+                        maybe_cmd = rx.recv() => match maybe_cmd {
+                            Some(cmd) => cmd,
+                            None => break,
+                        },
+                        _ = goal_daemon_tick.tick() => Command::WakeDaemonTick,
+                    };
                     match cmd {
                         Command::Prompt {
                             session_id: target_id,
@@ -2785,6 +3183,50 @@ pub fn spawn_worker(startup: WorkerStartup) {
                                 session_grants.clone(),
                                 thread_id,
                                 goal,
+                            );
+                        }
+                        Command::TriggerGoal {
+                            thread_id,
+                            goal,
+                            event,
+                        } => {
+                            spawn_triggered_goal_worker(
+                                app.clone(),
+                                app_server.clone(),
+                                pending.clone(),
+                                questions.clone(),
+                                cancels.clone(),
+                                running.clone(),
+                                deferred_prompts.clone(),
+                                lifecycle.clone(),
+                                session_grants.clone(),
+                                thread_id,
+                                goal,
+                                event,
+                            );
+                        }
+                        Command::WakeDaemonTick => {
+                            dispatch_due_background_goals(
+                                &app,
+                                &app_server,
+                                &pending,
+                                &questions,
+                                &cancels,
+                                &running,
+                                &deferred_prompts,
+                                &lifecycle,
+                                &session_grants,
+                            );
+                            maybe_spawn_connector_poll(
+                                &app,
+                                &app_server,
+                                &pending,
+                                &questions,
+                                &cancels,
+                                &running,
+                                &deferred_prompts,
+                                &lifecycle,
+                                &session_grants,
                             );
                         }
                         Command::SetPermissionMode {
@@ -3458,6 +3900,7 @@ mod tests {
                     goal_id: wcx_protocol::GoalId::new("goal").unwrap(),
                     revision: 2,
                     round: 1,
+                    event_digest: None,
                 }],
                 started_at: 1,
                 completed_at: Some(2),

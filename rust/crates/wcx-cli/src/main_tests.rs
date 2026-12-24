@@ -525,4 +525,367 @@ mod tests {
         let pptx = doc_prompt("pptx", "deck.pptx");
         assert!(pptx.to_lowercase().contains("python-pptx"));
     }
+
+    struct MockDaemonPatrolProvider {
+        calls: std::cell::RefCell<usize>,
+        saw_mutating_tool: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        saw_stage_draft: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        stage_title: String,
+    }
+
+    #[async_trait(?Send)]
+    impl wcx_core::Provider for MockDaemonPatrolProvider {
+        fn model(&self) -> &str {
+            "mock-daemon-patrol"
+        }
+
+        async fn chat(
+            &self,
+            _messages: &[Value],
+            tools: &[Value],
+            _reasoning_effort: Option<&str>,
+        ) -> wcx_provider::ModelResponse {
+            for tool in tools {
+                let name = tool
+                    .get("function")
+                    .and_then(|f| f.get("name"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if matches!(
+                    name,
+                    "apply_patch"
+                        | "str_replace_editor"
+                        | "shell"
+                        | "manage_connectors"
+                        | "write_file"
+                        | "edit_file"
+                ) {
+                    self.saw_mutating_tool
+                        .store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                if name == "stage_draft" {
+                    self.saw_stage_draft
+                        .store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+
+            let mut calls = self.calls.borrow_mut();
+            *calls += 1;
+            let mut usage = BTreeMap::new();
+            usage.insert("prompt_tokens".into(), 120);
+            usage.insert("completion_tokens".into(), 30);
+
+            if *calls == 1 {
+                wcx_provider::ModelResponse {
+                    content: "Staging a review draft in .wcx/inbox.".into(),
+                    tool_calls: vec![wcx_provider::ToolCall {
+                        id: "call_stage_1".into(),
+                        name: "stage_draft".into(),
+                        arguments: json!({
+                            "channel": "note",
+                            "title": self.stage_title,
+                            "body": "Headless daemon detected an update and staged this draft."
+                        }),
+                    }],
+                    usage,
+                    ..Default::default()
+                }
+            } else {
+                wcx_provider::ModelResponse {
+                    content: format!("Completed patrol round and staged '{}'.", self.stage_title),
+                    usage,
+                    ..Default::default()
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn daemon_cycle_arms_event_watch_goal_polls_file_connector_and_stages_inbox_draft() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        use wcx_app_server::AppServer;
+        use wcx_core::{upsert_workspace_connector, ConnectorSpec, LocalOnlyFeedTransport};
+        use wcx_protocol::{GoalRef, GoalWakePolicy};
+        use wcx_thread_store::JsonThreadStore;
+
+        let root = std::env::temp_dir().join(format!("wcx_daemon_e2e_{}", new_session_id()));
+        let workspace = root.join("workspace");
+        let watched = workspace.join("watched");
+        let store_path = root.join("threads-v2.json");
+        std::fs::create_dir_all(&watched).unwrap();
+
+        let t0: i64 = 1_776_758_400_000;
+
+        // 1. Seed a durable EventWatch goal in JsonThreadStore, then drop the AppServer
+        //    to simulate the GUI closing (leaving GoalActivation::Disarmed across restarts).
+        {
+            let store = Arc::new(JsonThreadStore::open(&store_path).unwrap());
+            let server = AppServer::new(store, move || t0);
+            let thread_id = match server
+                .dispatch(ClientRequest::ThreadCreate {
+                    thread_id: None,
+                    workspace: workspace.to_string_lossy().into_owned(),
+                    title: "Invoice Watch".into(),
+                    harness_profile: "full".into(),
+                })
+                .unwrap()
+                .response
+                .payload
+            {
+                ResponsePayload::Thread(t) => t.metadata.id,
+                _ => panic!("expected Thread"),
+            };
+            let goal = match server
+                .dispatch(ClientRequest::GoalCreate {
+                    thread_id: thread_id.clone(),
+                    objective: "Monitor incoming invoice files and stage inbox summaries.".into(),
+                    max_goal_rounds: 5,
+                })
+                .unwrap()
+                .response
+                .payload
+            {
+                ResponsePayload::Goal(Some(g)) => g,
+                _ => panic!("expected Goal"),
+            };
+            server
+                .dispatch(ClientRequest::GoalConfigureWake {
+                    thread_id,
+                    goal: GoalRef {
+                        id: goal.goal.id,
+                        revision: goal.goal.revision,
+                    },
+                    wake_policy: GoalWakePolicy::EventWatch {
+                        source: "file_watch".into(),
+                        filter: Some("invoice".into()),
+                    },
+                    max_rounds_per_day: Some(3),
+                })
+                .unwrap();
+        }
+
+        // 2. Register and baseline a FileWatch connector in .wcx/connectors.json.
+        upsert_workspace_connector(
+            &workspace,
+            ConnectorSpec::FileWatch {
+                id: "watch-invoices".into(),
+                enabled: true,
+                source: "file_watch".into(),
+                path: "watched".into(),
+                include_filter: Some("invoice".into()),
+                max_depth: 2,
+                poll_interval_secs: 15,
+            },
+            t0,
+            &LocalOnlyFeedTransport,
+        )
+        .unwrap();
+
+        // Drop a matching invoice file after baseline.
+        std::fs::write(watched.join("invoice-2026.txt"), "Amount due: $420").unwrap();
+
+        // 3. Cold-start headless daemon AppServer.
+        let store = Arc::new(JsonThreadStore::open(&store_path).unwrap());
+        let daemon_server = Arc::new(AppServer::new(store, move || t0 + 60_000));
+        let daemon_args = Args {
+            daemon: true,
+            daemon_once: true,
+            workspace: Some(workspace.clone()),
+            ..Default::default()
+        };
+
+        let saw_mutating = Arc::new(AtomicBool::new(false));
+        let saw_stage_draft = Arc::new(AtomicBool::new(false));
+        let make_provider = {
+            let saw_mutating = saw_mutating.clone();
+            let saw_stage_draft = saw_stage_draft.clone();
+            move |_cfg: &Config| -> Box<dyn wcx_core::Provider> {
+                Box::new(MockDaemonPatrolProvider {
+                    calls: std::cell::RefCell::new(0),
+                    saw_mutating_tool: saw_mutating.clone(),
+                    saw_stage_draft: saw_stage_draft.clone(),
+                    stage_title: "Invoice 2026 Draft".into(),
+                })
+            }
+        };
+
+        // Cycle 1: auto-arms disarmed EventWatch goal, polls FileWatch, plans & executes TriggerWake.
+        let cycle = crate::daemon::run_daemon_cycle(
+            &daemon_server,
+            &daemon_args,
+            Some(&workspace),
+            Some(&workspace),
+            &LocalOnlyFeedTransport,
+            t0 + 60_000,
+            Some(&make_provider),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(cycle.eligible_goals, 1);
+        assert_eq!(cycle.newly_armed_goals, 1);
+        assert_eq!(cycle.polled_connectors, 1);
+        assert_eq!(cycle.emitted_connector_events, 1);
+        assert_eq!(cycle.planned_wakes, 1);
+        assert_eq!(cycle.failed_wakes, 0);
+        assert_eq!(cycle.executed_wakes.len(), 1);
+        assert_eq!(cycle.executed_wakes[0].stop_reason, "completed");
+        assert_eq!(cycle.executed_wakes[0].staged_drafts, 1);
+        assert!(
+            !saw_mutating.load(Ordering::SeqCst),
+            "TriggerWake must strip mutating tools"
+        );
+        assert!(
+            saw_stage_draft.load(Ordering::SeqCst),
+            "TriggerWake must expose stage_draft"
+        );
+
+        let inbox_dir = workspace.join(".wcx").join("inbox");
+        let drafts: Vec<_> = std::fs::read_dir(&inbox_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("json"))
+            .collect();
+        assert_eq!(drafts.len(), 1);
+        let draft_text = std::fs::read_to_string(drafts[0].path()).unwrap();
+        assert!(draft_text.contains("Invoice 2026 Draft"), "{draft_text}");
+
+        let formatted = crate::daemon::format_daemon_cycle_report(&cycle);
+        assert!(formatted.contains("wakes_executed=1"), "{formatted}");
+        assert!(formatted.contains("staged_drafts=1"), "{formatted}");
+
+        // Cycle 2 with no new files: goal remains armed, watermark prevents duplicate wake.
+        let quiet = crate::daemon::run_daemon_cycle(
+            &daemon_server,
+            &daemon_args,
+            Some(&workspace),
+            Some(&workspace),
+            &LocalOnlyFeedTransport,
+            t0 + 90_000,
+            Some(&make_provider),
+        )
+        .await
+        .unwrap();
+        assert_eq!(quiet.newly_armed_goals, 0);
+        assert_eq!(quiet.emitted_connector_events, 0);
+        assert!(quiet.executed_wakes.is_empty());
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn daemon_cycle_wakes_due_schedule_goal_and_respects_workspace_filter() {
+        use std::sync::atomic::AtomicBool;
+        use std::sync::Arc;
+        use wcx_app_server::AppServer;
+        use wcx_core::LocalOnlyFeedTransport;
+        use wcx_protocol::{GoalRef, GoalWakePolicy};
+        use wcx_thread_store::JsonThreadStore;
+
+        let root = std::env::temp_dir().join(format!("wcx_daemon_sched_{}", new_session_id()));
+        let ws_a = root.join("ws-a");
+        let ws_b = root.join("ws-b");
+        let store_path = root.join("threads-v2.json");
+        std::fs::create_dir_all(&ws_a).unwrap();
+        std::fs::create_dir_all(&ws_b).unwrap();
+
+        let t0: i64 = 1_776_758_400_000;
+        {
+            let store = Arc::new(JsonThreadStore::open(&store_path).unwrap());
+            let server = AppServer::new(store, move || t0);
+            let thread_id = match server
+                .dispatch(ClientRequest::ThreadCreate {
+                    thread_id: None,
+                    workspace: ws_a.to_string_lossy().into_owned(),
+                    title: "Hourly Digest".into(),
+                    harness_profile: "full".into(),
+                })
+                .unwrap()
+                .response
+                .payload
+            {
+                ResponsePayload::Thread(t) => t.metadata.id,
+                _ => panic!("expected Thread"),
+            };
+            let goal = match server
+                .dispatch(ClientRequest::GoalCreate {
+                    thread_id: thread_id.clone(),
+                    objective: "Stage a brief scheduled digest note.".into(),
+                    max_goal_rounds: 5,
+                })
+                .unwrap()
+                .response
+                .payload
+            {
+                ResponsePayload::Goal(Some(g)) => g,
+                _ => panic!("expected Goal"),
+            };
+            server
+                .dispatch(ClientRequest::GoalConfigureWake {
+                    thread_id,
+                    goal: GoalRef {
+                        id: goal.goal.id,
+                        revision: goal.goal.revision,
+                    },
+                    wake_policy: GoalWakePolicy::Schedule {
+                        cron_or_window: "every 1m".into(),
+                    },
+                    max_rounds_per_day: Some(4),
+                })
+                .unwrap();
+        }
+
+        let store = Arc::new(JsonThreadStore::open(&store_path).unwrap());
+        let daemon_server = Arc::new(AppServer::new(store, move || t0 + 120_000));
+        let daemon_args = Args {
+            daemon: true,
+            daemon_once: true,
+            ..Default::default()
+        };
+
+        let make_provider = |_cfg: &Config| -> Box<dyn wcx_core::Provider> {
+            Box::new(MockDaemonPatrolProvider {
+                calls: std::cell::RefCell::new(0),
+                saw_mutating_tool: Arc::new(AtomicBool::new(false)),
+                saw_stage_draft: Arc::new(AtomicBool::new(false)),
+                stage_title: "Scheduled Digest".into(),
+            })
+        };
+
+        // Filtered to ws_b -> ws_a's goal is neither armed nor woken.
+        let skipped = crate::daemon::run_daemon_cycle(
+            &daemon_server,
+            &daemon_args,
+            Some(&ws_b),
+            Some(&ws_b),
+            &LocalOnlyFeedTransport,
+            t0 + 120_000,
+            Some(&make_provider),
+        )
+        .await
+        .unwrap();
+        assert_eq!(skipped.eligible_goals, 0);
+        assert!(skipped.executed_wakes.is_empty());
+
+        // Filtered to ws_a -> arms and executes the due Schedule wake.
+        let woken = crate::daemon::run_daemon_cycle(
+            &daemon_server,
+            &daemon_args,
+            Some(&ws_a),
+            Some(&ws_a),
+            &LocalOnlyFeedTransport,
+            t0 + 120_000,
+            Some(&make_provider),
+        )
+        .await
+        .unwrap();
+        assert_eq!(woken.eligible_goals, 1);
+        assert_eq!(woken.newly_armed_goals, 1);
+        assert_eq!(woken.executed_wakes.len(), 1);
+        assert_eq!(woken.executed_wakes[0].staged_drafts, 1);
+        assert_eq!(woken.failed_wakes, 0);
+
+        let _ = std::fs::remove_dir_all(root);
+    }
 }

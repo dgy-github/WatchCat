@@ -8,10 +8,14 @@ wcx — WatchCat coding agent CLI
 
 USAGE:
     wcx [OPTIONS] [PROMPT]
+    wcx daemon [OPTIONS]
 
 ARGS:
     PROMPT                  Run a single turn with this prompt, print the reply, exit.
                             Omit to start the interactive REPL.
+    daemon                  Run the headless Personal Agent background patrol daemon
+                            (polls external connectors & wakes due Schedule/EventWatch goals
+                            into .wcx/inbox even when the WatchCat GUI is closed).
 
 OPTIONS:
     -w, --workspace <DIR>   Workspace root (default: current directory).
@@ -50,7 +54,11 @@ OPTIONS:
         --outcomes [report] Print autonomous completion rate (ACR) & compounding feedback report.
         --since <DURATION>  Time window for --outcomes (e.g. 7d, 30d, 24h; default: 30d).
         --by <DIMS>         Slice dimensions for --outcomes (category,model,policy).
-        --json              Emit --outcomes report as JSON.
+        --json              Emit --outcomes or `wcx daemon --once` report as JSON.
+        --daemon            Start headless background patrol daemon (same as `wcx daemon`).
+        --once              In `wcx daemon`, run one connector-poll + wake cycle and exit.
+        --interval <SECS>   In `wcx daemon`, patrol tick interval in seconds (default: 15).
+        --all-workspaces    In `wcx daemon`, patrol all active workspaces even if -w is set.
         --os-sandbox-setup  Windows, once per drive: let the os_sandbox = \"enforce\" container
                             query the workspace's drive root (one administrator prompt),
                             so cmd's del and dir work inside it. Then exit.
@@ -93,6 +101,14 @@ pub struct Args {
     pub since: Option<String>,
     pub by: Option<String>,
     pub json: bool,
+    /// Run headless Personal Agent background patrol loop (`wcx daemon` / `--daemon`).
+    pub daemon: bool,
+    /// Run a single connector-poll + background wake pass and exit (`--once`).
+    pub daemon_once: bool,
+    /// Poll & wake interval in seconds for continuous `wcx daemon` (`--interval`).
+    pub daemon_interval_secs: Option<u64>,
+    /// Patrol active Schedule/EventWatch goals across all workspaces (`--all-workspaces`).
+    pub all_workspaces: bool,
     /// Print the default genome (system_prompt + core tool descriptions) as TOML and exit.
     pub dump_genome: bool,
     /// Grant the AppContainer access to the workspace's volume roots, then exit.
@@ -111,6 +127,11 @@ pub fn parse_args(argv: &[String]) -> Result<Args, String> {
 
     while i < argv.len() {
         let a = &argv[i];
+        if !positional_only && prompt_parts.is_empty() && !args.daemon && a == "daemon" {
+            args.daemon = true;
+            i += 1;
+            continue;
+        }
         if positional_only || !a.starts_with('-') {
             prompt_parts.push(a.clone());
             i += 1;
@@ -173,6 +194,12 @@ pub fn parse_args(argv: &[String]) -> Result<Args, String> {
             "--since" => args.since = Some(take_value(argv, &mut i, a)?),
             "--by" => args.by = Some(take_value(argv, &mut i, a)?),
             "--json" => args.json = true,
+            "--daemon" => args.daemon = true,
+            "--once" => args.daemon_once = true,
+            "--interval" | "--daemon-interval" => {
+                args.daemon_interval_secs = Some(take_positive_u64(argv, &mut i, a)?);
+            }
+            "--all-workspaces" => args.all_workspaces = true,
             "--dump-genome" => args.dump_genome = true,
             "--os-sandbox-setup" => args.os_sandbox_setup = true,
             "--disable-context-edit" => args.disable_context_edit = true,
@@ -207,6 +234,20 @@ pub fn parse_args(argv: &[String]) -> Result<Args, String> {
         i += 1;
     }
 
+    if !args.daemon
+        && (args.daemon_once || args.daemon_interval_secs.is_some() || args.all_workspaces)
+    {
+        return Err(
+            "daemon options (--once, --interval, --all-workspaces) require `wcx daemon` or `--daemon`"
+                .to_string(),
+        );
+    }
+    if args.daemon && !prompt_parts.is_empty() {
+        return Err(format!(
+            "unexpected positional argument '{}' in `wcx daemon` mode",
+            prompt_parts.join(" ")
+        ));
+    }
     if !prompt_parts.is_empty() {
         args.prompt = Some(prompt_parts.join(" "));
     }
@@ -226,6 +267,17 @@ fn take_i64(argv: &[String], i: &mut usize, flag: &str) -> Result<i64, String> {
     let raw = take_value(argv, i, flag)?;
     raw.parse::<i64>()
         .map_err(|_| format!("option '{flag}' needs an integer value"))
+}
+
+fn take_positive_u64(argv: &[String], i: &mut usize, flag: &str) -> Result<u64, String> {
+    let raw = take_value(argv, i, flag)?;
+    let parsed = raw
+        .parse::<u64>()
+        .map_err(|_| format!("option '{flag}' needs a positive integer value"))?;
+    if parsed == 0 {
+        return Err(format!("option '{flag}' must be at least 1"));
+    }
+    Ok(parsed)
 }
 
 #[cfg(test)]
@@ -362,5 +414,43 @@ mod tests {
         assert_eq!(a.since.as_deref(), Some("30d"));
         assert_eq!(a.by.as_deref(), Some("category,model,policy"));
         assert!(a.json);
+    }
+
+    #[test]
+    fn daemon_subcommand_and_flags() {
+        let a = args(&[
+            "daemon",
+            "--once",
+            "--interval",
+            "20",
+            "--all-workspaces",
+            "--json",
+        ])
+        .unwrap();
+        assert!(a.daemon);
+        assert!(a.daemon_once);
+        assert_eq!(a.daemon_interval_secs, Some(20));
+        assert!(a.all_workspaces);
+        assert!(a.json);
+        assert!(a.prompt.is_none());
+
+        let scoped = args(&["-w", "D:\\Proj", "daemon"]).unwrap();
+        assert!(scoped.daemon);
+        assert_eq!(scoped.workspace, Some(PathBuf::from("D:\\Proj")));
+
+        let prompt_with_daemon_word = args(&["explain", "daemon", "mode"]).unwrap();
+        assert!(!prompt_with_daemon_word.daemon);
+        assert_eq!(
+            prompt_with_daemon_word.prompt.as_deref(),
+            Some("explain daemon mode")
+        );
+
+        let literal = args(&["--", "daemon"]).unwrap();
+        assert!(!literal.daemon);
+        assert_eq!(literal.prompt.as_deref(), Some("daemon"));
+
+        assert!(args(&["--once"]).is_err());
+        assert!(args(&["daemon", "--interval", "0"]).is_err());
+        assert!(args(&["daemon", "extra"]).is_err());
     }
 }

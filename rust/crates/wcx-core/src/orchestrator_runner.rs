@@ -319,6 +319,7 @@ impl HarnessAgentRunner {
             recalled_note_ids: promoted.recalled_note_ids,
             files_touched: promoted.files_touched,
             file_hashes,
+            receipts: Vec::new(),
             workspace_revision: crate::agent_state::read_workspace_revision(&self.cfg.workspace),
             usage,
             duration_ms,

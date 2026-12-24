@@ -1,7 +1,7 @@
 use crate::{AppServer, AppServerError};
 use wcx_protocol::{
     ClientRequest, GoalBlockReason, GoalPhase, GoalRef, GoalView, ResponsePayload, ThreadId,
-    TurnId, TurnStatus,
+    TriggerEvent, TriggerGateVerdict, TurnId, TurnStatus,
 };
 use wcx_thread_store::{ThreadStore, ThreadStoreError};
 
@@ -15,6 +15,14 @@ pub enum GoalRoundDriveOutcome {
         prompt: String,
     },
     Blocked(GoalView),
+}
+
+/// Outcome of evaluating an external or scheduled [`TriggerEvent`] through
+/// `TriggerGate` before reserving a durable Goal round.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TriggeredGoalDriveOutcome {
+    Drive(GoalRoundDriveOutcome),
+    Suppressed(TriggerGateVerdict),
 }
 
 /// Serialized, no-model-call coordinator for one automatic Goal round.
@@ -35,13 +43,45 @@ impl<'a, S: ThreadStore> GoalRoundDriver<'a, S> {
         turn_id: TurnId,
         checkpoint: impl FnOnce() -> Result<(), String>,
     ) -> Result<GoalRoundDriveOutcome, AppServerError> {
+        self.reserve_internal(thread_id, turn_id, None, checkpoint)
+            .map(|outcome| match outcome {
+                TriggeredGoalDriveOutcome::Drive(drive) => drive,
+                TriggeredGoalDriveOutcome::Suppressed(_) => GoalRoundDriveOutcome::Idle,
+            })
+    }
+
+    /// Evaluate `event` against the durable Goal's `TriggerGate` (dedup digest,
+    /// daily quota, and source/filter rules) before reserving a model round.
+    pub fn reserve_triggered(
+        &self,
+        thread_id: &ThreadId,
+        turn_id: TurnId,
+        event: &TriggerEvent,
+        checkpoint: impl FnOnce() -> Result<(), String>,
+    ) -> Result<TriggeredGoalDriveOutcome, AppServerError> {
+        self.reserve_internal(thread_id, turn_id, Some(event), checkpoint)
+    }
+
+    fn reserve_internal(
+        &self,
+        thread_id: &ThreadId,
+        turn_id: TurnId,
+        trigger: Option<&TriggerEvent>,
+        checkpoint: impl FnOnce() -> Result<(), String>,
+    ) -> Result<TriggeredGoalDriveOutcome, AppServerError> {
         let Some(before) = self.read(thread_id)? else {
-            return Ok(GoalRoundDriveOutcome::Idle);
+            return Ok(TriggeredGoalDriveOutcome::Drive(GoalRoundDriveOutcome::Idle));
         };
         if before.goal.phase != GoalPhase::Active
             || before.activation != wcx_protocol::GoalActivation::Armed
         {
-            return Ok(GoalRoundDriveOutcome::Idle);
+            return Ok(TriggeredGoalDriveOutcome::Drive(GoalRoundDriveOutcome::Idle));
+        }
+        if let Some(event) = trigger {
+            let verdict = before.goal.evaluate_trigger(event);
+            if verdict != TriggerGateVerdict::Admit {
+                return Ok(TriggeredGoalDriveOutcome::Suppressed(verdict));
+            }
         }
         if before.goal.rounds_started >= before.goal.max_goal_rounds {
             let blocked = self.server.dispatch(ClientRequest::GoalBlock {
@@ -55,7 +95,9 @@ impl<'a, S: ThreadStore> GoalRoundDriver<'a, S> {
                     ),
                 },
             })?;
-            return Ok(GoalRoundDriveOutcome::Blocked(expect_goal(blocked)?));
+            return Ok(TriggeredGoalDriveOutcome::Drive(
+                GoalRoundDriveOutcome::Blocked(expect_goal(blocked)?),
+            ));
         }
 
         if let Err(error) = checkpoint() {
@@ -71,33 +113,48 @@ impl<'a, S: ThreadStore> GoalRoundDriver<'a, S> {
         }
 
         let Some(after) = self.read(thread_id)? else {
-            return Ok(GoalRoundDriveOutcome::Idle);
+            return Ok(TriggeredGoalDriveOutcome::Drive(GoalRoundDriveOutcome::Idle));
         };
         if after != before {
-            return Ok(GoalRoundDriveOutcome::Idle);
+            return Ok(TriggeredGoalDriveOutcome::Drive(GoalRoundDriveOutcome::Idle));
+        }
+        if let Some(event) = trigger {
+            let verdict = after.goal.evaluate_trigger(event);
+            if verdict != TriggerGateVerdict::Admit {
+                return Ok(TriggeredGoalDriveOutcome::Suppressed(verdict));
+            }
         }
         let round = after.goal.rounds_started + 1;
-        let prompt = render_prompt(&after, round);
+        let prompt = match trigger {
+            Some(event) => render_trigger_prompt(&after, round, event),
+            None => render_prompt(&after, round),
+        };
+        let event_digest = trigger
+            .map(|e| e.event_digest.trim().to_string())
+            .filter(|d| !d.is_empty());
         let started = self.server.dispatch(ClientRequest::GoalRoundStart {
             thread_id: thread_id.clone(),
             turn_id: turn_id.clone(),
             goal: goal_ref(&after),
             round,
             prompt: prompt.clone(),
+            event_digest,
         });
         match started {
-            Ok(outcome) => Ok(GoalRoundDriveOutcome::Reserved {
-                turn_id,
-                goal: expect_goal(outcome)?,
-                prompt,
-            }),
+            Ok(outcome) => Ok(TriggeredGoalDriveOutcome::Drive(
+                GoalRoundDriveOutcome::Reserved {
+                    turn_id,
+                    goal: expect_goal(outcome)?,
+                    prompt,
+                },
+            )),
             Err(AppServerError::Store(ThreadStoreError::Busy { .. }))
-            | Err(AppServerError::Store(ThreadStoreError::LeaseBusy(_))) => {
-                Ok(GoalRoundDriveOutcome::CompetingTurn)
-            }
+            | Err(AppServerError::Store(ThreadStoreError::LeaseBusy(_))) => Ok(
+                TriggeredGoalDriveOutcome::Drive(GoalRoundDriveOutcome::CompetingTurn),
+            ),
             Err(AppServerError::Store(ThreadStoreError::StaleGoal { .. }))
             | Err(AppServerError::Store(ThreadStoreError::InvalidGoalRound(_))) => {
-                Ok(GoalRoundDriveOutcome::Idle)
+                Ok(TriggeredGoalDriveOutcome::Drive(GoalRoundDriveOutcome::Idle))
             }
             Err(error) => {
                 let _ = self
@@ -126,6 +183,19 @@ impl<'a, S: ThreadStore> GoalRoundDriver<'a, S> {
                 Err(error)
             }
         }
+    }
+
+    /// Cleanly abort a reserved background round on host shutdown without
+    /// mutating the durable `GoalPhase::Active` state to `Paused`.
+    pub fn abort_reserved_on_shutdown(
+        &self,
+        thread_id: &ThreadId,
+        turn_id: TurnId,
+        goal: GoalRef,
+    ) -> Result<(), AppServerError> {
+        self.finish_turn(thread_id, turn_id, TurnStatus::Cancelled, None)?;
+        let _ = self.server.disarm_goal_if_matches(thread_id, &goal)?;
+        Ok(())
     }
 
     pub fn fail_reserved(
@@ -209,5 +279,16 @@ fn render_prompt(goal: &GoalView, round: u32) -> String {
     format!(
         "Continue the persisted objective below in the same session.\n\nObjective: {}\nGoal round: {round}/{}\n\nMake concrete progress, preserve existing work, and use get_goal before any update_goal call. Do not report completion unless the full objective is actually achieved.",
         goal.goal.objective, goal.goal.max_goal_rounds
+    )
+}
+
+fn render_trigger_prompt(goal: &GoalView, round: u32, event: &TriggerEvent) -> String {
+    format!(
+        "An external Personal Agent trigger matched your persisted objective.\n\nObjective: {}\nGoal round: {round}/{}\nTrigger source: {}\nEvent digest: {}\nEvent summary:\n{}\n\nOperate in unattended background mode: gather context with read-only tools, use stage_draft to prepare drafts or actionable cards for human review, and do not perform irreversible external actions.",
+        goal.goal.objective,
+        goal.goal.max_goal_rounds,
+        event.source,
+        event.event_digest,
+        event.summary
     )
 }

@@ -2,11 +2,16 @@
 mod adapter;
 mod goal_driver;
 mod goal_operations;
+mod goal_scheduler;
 mod outcome;
 mod runtime_operations;
 mod thread_operations;
 pub use adapter::AppServerAdapter;
-pub use goal_driver::{GoalRoundDriveOutcome, GoalRoundDriver};
+pub use goal_driver::{GoalRoundDriveOutcome, GoalRoundDriver, TriggeredGoalDriveOutcome};
+pub use goal_scheduler::{
+    compute_trigger_digest, plan_due_background_wakes, pop_next_workspace_trigger_file,
+    route_external_trigger, PlannedGoalWake, TriggerBroadcastOutcome,
+};
 use wcx_protocol::{
     ClientRequest, Event, EventEnvelope, ResponsePayload, ServerResponse, Thread, ThreadMetadata,
     PROTOCOL_VERSION,
@@ -62,6 +67,7 @@ fn pending_activation_thread_ids(request: &ClientRequest) -> Vec<wcx_protocol::T
         | ThreadModelContextReplace { thread_id, .. }
         | GoalCreate { thread_id, .. }
         | GoalEdit { thread_id, .. }
+        | GoalConfigureWake { thread_id, .. }
         | GoalPause { thread_id, .. }
         | GoalResume { thread_id, .. }
         | GoalBlock { thread_id, .. }
@@ -135,6 +141,7 @@ impl<S: ThreadStore> AppServer<S> {
             request @ (ClientRequest::GoalRead { .. }
             | ClientRequest::GoalCreate { .. }
             | ClientRequest::GoalEdit { .. }
+            | ClientRequest::GoalConfigureWake { .. }
             | ClientRequest::GoalPause { .. }
             | ClientRequest::GoalResume { .. }
             | ClientRequest::GoalBlock { .. }
@@ -383,18 +390,29 @@ impl<S: ThreadStore> AppServer<S> {
                     thread_id: thread_id.clone(),
                     goal,
                 })?;
-                let goal_ref = match &outcome.response.payload {
-                    ResponsePayload::Goal(Some(view)) => wcx_protocol::GoalRef {
-                        id: view.goal.id.clone(),
-                        revision: view.goal.revision,
-                    },
+                let (goal_ref, is_continuous) = match &outcome.response.payload {
+                    ResponsePayload::Goal(Some(view)) => (
+                        wcx_protocol::GoalRef {
+                            id: view.goal.id.clone(),
+                            revision: view.goal.revision,
+                        },
+                        matches!(
+                            view.goal.wake_policy,
+                            wcx_protocol::GoalWakePolicy::Continuous
+                        ),
+                    ),
                     _ => {
                         return Err(AppServerError::Runtime(
                             "goal resume returned an unexpected response".into(),
                         ));
                     }
                 };
-                if let Err(error) = runtime.continue_goal(&thread_id, &goal_ref) {
+                let host_accept = if is_continuous {
+                    runtime.continue_goal(&thread_id, &goal_ref)
+                } else {
+                    runtime.arm_background_goal(&thread_id, &goal_ref)
+                };
+                if let Err(error) = host_accept {
                     // Durable phase may remain active, but process-local authority
                     // must fail closed when the host did not accept the work.
                     let _ = self.disarm_goal_if_matches(&thread_id, &goal_ref);
@@ -861,6 +879,41 @@ impl<S: ThreadStore> AppServer<S> {
             return Ok(true);
         }
         Ok(false)
+    }
+
+    /// Current clock reading in epoch milliseconds.
+    pub fn now_millis(&self) -> i64 {
+        (self.clock)()
+    }
+
+    /// Snapshot all currently armed Goals in this live process alongside their
+    /// durable Thread workspace paths. Complexity is `O(armed_goals)` rather than
+    /// scanning all historical Threads on disk.
+    pub fn armed_goals(
+        &self,
+    ) -> Result<Vec<(wcx_protocol::ThreadId, String, wcx_protocol::GoalView)>, AppServerError> {
+        let _transition = self.lock_goal_transition()?;
+        let mut activations = self.lock_goal_activations()?;
+        if activations.is_empty() {
+            return Ok(Vec::new());
+        }
+        let keys: Vec<String> = activations.keys().cloned().collect();
+        let mut out = Vec::with_capacity(keys.len());
+        for raw_tid in keys {
+            let Ok(tid) = wcx_protocol::ThreadId::new(raw_tid.clone()) else {
+                activations.remove(&raw_tid);
+                continue;
+            };
+            let Some((thread, Some(goal))) = self.store.read_with_goal(&tid)? else {
+                activations.remove(&raw_tid);
+                continue;
+            };
+            let view = Self::goal_view_with_activations(&tid, goal, &mut activations);
+            if view.activation == wcx_protocol::GoalActivation::Armed {
+                out.push((tid, thread.metadata.workspace, view));
+            }
+        }
+        Ok(out)
     }
 }
 

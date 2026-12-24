@@ -4,8 +4,11 @@
   import type { AppRuntimeController } from "../lib/app-runtime-controller.svelte";
   import type { CheckpointController } from "../lib/checkpoint-controller.svelte";
   import type { ComposerController } from "../lib/composer-controller.svelte";
+  import type { ConnectorController } from "../lib/connector-controller.svelte";
   import type { FileBrowserController } from "../lib/file-browser-controller.svelte";
   import type { GitWorkspaceController } from "../lib/git-workspace-controller.svelte";
+  import type { GoalController } from "../lib/goal-controller.svelte";
+  import type { InboxController } from "../lib/inbox-controller.svelte";
   import type { MemoryController } from "../lib/memory-controller.svelte";
   import type { ForgeController } from "../lib/forge-controller.svelte";
   import { reasoningEffortsForModel, type ModelControlsController } from "../lib/model-controls-controller.svelte";
@@ -19,7 +22,7 @@
   type ThemeMode = "system" | "light" | "dark";
   let {
     panels, checkpointController, thread, gitWorkspace, runtime, fileBrowser,
-    threadLifecycle, memoryController, forgeController, settingsController, pluginController,
+    threadLifecycle, memoryController, inboxController, connectorController, goalController, forgeController, settingsController, pluginController,
     modelControls, composer, themeMode = $bindable(), setThemeMode,
   }: {
     panels: PanelController;
@@ -30,6 +33,9 @@
     fileBrowser: FileBrowserController;
     threadLifecycle: ThreadLifecycleController;
     memoryController: MemoryController;
+    inboxController: InboxController;
+    connectorController: ConnectorController;
+    goalController: GoalController;
     forgeController: ForgeController;
     settingsController: SettingsController;
     pluginController: PluginController;
@@ -67,7 +73,9 @@
   mergeMemory={memoryController.mergeWithModel} cancelMemoryMerge={memoryController.cancelMerge}
   memoryMergeStatus={memoryController.mergeStatus}
   openMemoryFile={memoryController.openFile} fmtTs={memoryController.formatTimestamp}
-  {forgeController}
+  {forgeController} {inboxController} {connectorController} {goalController}
+  openInbox={panels.openInbox} openConnectors={panels.openConnectors}
+  currentThreadId={thread.currentId}
 />
 
 <SettingsModal

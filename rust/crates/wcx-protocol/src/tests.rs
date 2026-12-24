@@ -90,6 +90,7 @@ fn visible_projection_keeps_each_request_and_only_the_final_answer() {
             goal_id: GoalId::new("goal").unwrap(),
             revision: 2,
             round: 1,
+            event_digest: None,
         },
         ThreadItem::ToolResult {
             id: ItemId::new("r").unwrap(),
@@ -171,6 +172,7 @@ fn goal_thread_and_item_requests_use_frontend_camel_case() {
             },
             round: 3,
             prompt: "continue".into(),
+            event_digest: None,
         },
         &[
             "\"method\":\"goalRoundStart\"",
@@ -363,4 +365,70 @@ fn legacy_thread_metadata_defaults_harness_profile_to_full() {
     }))
     .unwrap();
     assert_eq!(metadata.harness_profile, "full");
+}
+
+#[test]
+fn schedule_evaluator_matches_windows_intervals_and_cron_with_dedup_digests() {
+    // 2026-12-23 09:15:00 UTC (Wednesday -> weekday_sun0 == 3)
+    let wed_0915_utc = 1_798_017_300_000_i64;
+    let dt = decompose_utc_millis(wed_0915_utc);
+    assert_eq!(dt.year, 2026);
+    assert_eq!(dt.month, 12);
+    assert_eq!(dt.day, 23);
+    assert_eq!(dt.hour, 9);
+    assert_eq!(dt.minute, 15);
+    assert_eq!(dt.weekday_sun0, 3);
+
+    let morning = evaluate_schedule_trigger("morning", wed_0915_utc).expect("09:15 is morning");
+    assert_eq!(morning.event_digest, "schedule:morning:2026-12-23");
+    // 10:45 UTC same day produces identical digest so TriggerGate fires at most once
+    let morning_later =
+        evaluate_schedule_trigger("morning", wed_0915_utc + 90 * 60_000).unwrap();
+    assert_eq!(morning.event_digest, morning_later.event_digest);
+    // Evening does not match at 09:15 UTC
+    assert!(evaluate_schedule_trigger("evening", wed_0915_utc).is_none());
+
+    // Interval bucket rolls every 30m
+    let b1 = evaluate_schedule_trigger("every 30m", wed_0915_utc).unwrap();
+    let b1_same = evaluate_schedule_trigger("every 30m", wed_0915_utc + 5 * 60_000).unwrap();
+    let b2 = evaluate_schedule_trigger("every 30m", wed_0915_utc + 20 * 60_000).unwrap();
+    assert_eq!(b1.event_digest, b1_same.event_digest);
+    assert_ne!(b1.event_digest, b2.event_digest);
+
+    // 5-field cron: 15 9 * * 1-5 matches Wednesday 09:15 UTC, not 09:16 UTC
+    let cron_hit = evaluate_schedule_trigger("15 9 * * 1-5", wed_0915_utc).unwrap();
+    assert_eq!(cron_hit.event_digest, "schedule:cron:2026-12-23T09:15");
+    assert!(evaluate_schedule_trigger("15 9 * * 1-5", wed_0915_utc + 60_000).is_none());
+
+    assert!(validate_wake_policy(&GoalWakePolicy::Schedule {
+        cron_or_window: "every 15m".into()
+    })
+    .is_ok());
+    assert!(validate_wake_policy(&GoalWakePolicy::Schedule {
+        cron_or_window: "0m".into()
+    })
+    .is_err());
+    assert!(validate_wake_policy(&GoalWakePolicy::Schedule {
+        cron_or_window: "99 25 * * *".into()
+    })
+    .is_err());
+
+    assert_round_trip(
+        ClientRequest::GoalConfigureWake {
+            thread_id: ThreadId::new("thread-wake").unwrap(),
+            goal: GoalRef {
+                id: GoalId::new("goal-1").unwrap(),
+                revision: 2,
+            },
+            wake_policy: GoalWakePolicy::Schedule {
+                cron_or_window: "every 30m".into(),
+            },
+            max_rounds_per_day: Some(6),
+        },
+        &[
+            "\"method\":\"goalConfigureWake\"",
+            "\"cronOrWindow\":\"every 30m\"",
+            "\"maxRoundsPerDay\":6",
+        ],
+    );
 }

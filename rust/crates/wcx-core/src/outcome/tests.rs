@@ -34,6 +34,7 @@ fn sample_outcome(id: &str, role: TaskRole, category: TaskCategory) -> TaskOutco
         recalled_note_ids: vec!["n1".to_string()],
         files_touched: vec!["src/parser.rs".to_string()],
         file_hashes: BTreeMap::new(),
+        receipts: Vec::new(),
         workspace_revision: Some("abc1234".to_string()),
         usage: Usage {
             prompt_tokens: 100,
@@ -776,4 +777,82 @@ fn negative_label_records_regression_guardrail_only_when_regressed() {
             assert!(guards.is_empty(), "{guards:?}");
         }
     }
+}
+
+#[test]
+fn pa_categories_draft_reconciliation_and_delivery_postures_work() {
+    assert_eq!(
+        TaskCategory::classify("帮我给客户起草一封报价回信邮件", &["read_file".into()], true),
+        TaskCategory::CommsDraft
+    );
+    assert_eq!(
+        TaskCategory::classify("prepare reply", &["stage_draft".into()], true),
+        TaskCategory::CommsDraft
+    );
+    assert_eq!(
+        TaskCategory::classify("检查明天下午的日程会议冲突", &["mcp_calendar".into()], true),
+        TaskCategory::Schedule
+    );
+    assert_eq!(
+        TaskCategory::classify("生成今日收件箱巡检简报", &["mcp_mail".into()], true),
+        TaskCategory::Triage
+    );
+
+    assert_eq!(
+        reconcile_draft_receipt(
+            "d1",
+            "Hello Alice, attached is the Q4 proposal for your review.",
+            Some("Hello Alice, attached is the Q4 proposal for review."),
+        ),
+        FollowupSignal::Accepted
+    );
+    assert!(matches!(
+        reconcile_draft_receipt(
+            "d2",
+            "Hello Alice, attached is the Q4 proposal.",
+            Some("Completely different reply declining the meeting."),
+        ),
+        FollowupSignal::ManualEdit { .. }
+    ));
+    assert!(matches!(
+        reconcile_draft_receipt("d3", "Draft body", None),
+        FollowupSignal::Dismissed { .. }
+    ));
+    assert!(matches!(
+        reconcile_state_receipt("cal:evt-1", "10:00", "14:00", "10:00"),
+        FollowupSignal::Rollback { .. }
+    ));
+
+    let pre_singularity = SingularityStatus {
+        reached: false,
+        sample_size: 18,
+        min_required_sample: 30,
+        acr_strict: 0.72,
+        acr_strict_lower_bound: 0.49,
+        target_lower_bound: 0.60,
+        distance_to_singularity: -0.11,
+        rework_rate: 0.11,
+        max_rework_rate: 0.15,
+    };
+    assert_eq!(
+        recommend_delivery_posture(&pre_singularity, true, 0.10),
+        DeliveryPosture::L1StagedDraft
+    );
+    let post_singularity = SingularityStatus {
+        reached: true,
+        sample_size: 40,
+        ..pre_singularity
+    };
+    assert_eq!(
+        recommend_delivery_posture(&post_singularity, true, 0.10),
+        DeliveryPosture::L2BoundedAuto
+    );
+    assert_eq!(
+        recommend_delivery_posture(&post_singularity, false, 0.10),
+        DeliveryPosture::L1StagedDraft
+    );
+    assert_eq!(
+        recommend_delivery_posture(&post_singularity, true, 0.60),
+        DeliveryPosture::L0Digest
+    );
 }

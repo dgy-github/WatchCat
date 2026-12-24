@@ -675,28 +675,59 @@ impl ThreadStore for JsonThreadStore {
                     goal.max_goal_rounds
                 )));
             }
-            let valid_prompt = matches!(
-                turn.items.as_slice(),
+            let incoming_digest = match turn.items.as_slice() {
                 [ThreadItem::GoalMessage {
                     goal_id,
                     revision,
                     round: item_round,
                     text,
+                    event_digest,
                     ..
                 }] if goal_id == &goal.id
                     && *revision == goal.revision
                     && *item_round == round
-                    && !text.trim().is_empty()
-            );
-            if turn.status != TurnStatus::Running || !valid_prompt {
+                    && !text.trim().is_empty() => event_digest
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|d| !d.is_empty())
+                    .map(str::to_string),
+                _ => {
+                    return Err(ThreadStoreError::InvalidGoalRound(
+                        "goal round turn must start running with one matching non-empty goal message"
+                            .into(),
+                    ));
+                }
+            };
+            if turn.status != TurnStatus::Running {
                 return Err(ThreadStoreError::InvalidGoalRound(
                     "goal round turn must start running with one matching non-empty goal message"
                         .into(),
                 ));
             }
+            if let Some(ref digest) = incoming_digest {
+                if goal.last_event_digest.as_deref() == Some(digest.as_str()) {
+                    return Err(ThreadStoreError::InvalidGoalRound(
+                        "duplicate trigger event digest for goal round".into(),
+                    ));
+                }
+            }
             let started_at = turn.started_at;
+            let day_utc = wcx_protocol::utc_day_string(started_at);
+            let today_used = goal.effective_rounds_today(&day_utc);
+            if let Some(daily_limit) = goal.max_rounds_per_day {
+                if today_used >= daily_limit {
+                    return Err(ThreadStoreError::InvalidGoalRound(format!(
+                        "daily goal quota {daily_limit} reached for {day_utc}"
+                    )));
+                }
+            }
             claim_turn_in_state(state, &store_path, thread, turn)?;
             goal.rounds_started = round;
+            goal.rounds_started_today = today_used.saturating_add(1);
+            goal.quota_day_utc = Some(day_utc);
+            if incoming_digest.is_some() {
+                goal.last_event_digest = incoming_digest;
+            }
             goal.updated_at = started_at.max(goal.updated_at);
             state
                 .persisted

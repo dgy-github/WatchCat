@@ -605,16 +605,29 @@ pub async fn suggest_title_with_provider(
 }
 
 impl AgentLoop {
+    #[allow(dead_code)]
     async fn call_model(
         &self,
         schemas: &[Value],
         system_notes: &[String],
         sink: &mut Option<EventSink>,
     ) -> (ModelResponse, ContextEditStats) {
+        self.call_model_with_trailing(schemas, system_notes, &[], sink)
+            .await
+    }
+
+    async fn call_model_with_trailing(
+        &self,
+        schemas: &[Value],
+        system_notes: &[String],
+        trailing_notes: &[String],
+        sink: &mut Option<EventSink>,
+    ) -> (ModelResponse, ContextEditStats) {
         // Persistent semantic compaction owns history reduction. Do not silently
         // clip its recent tail again while constructing the provider request.
-        let edited = self.session.for_model_edited(
+        let edited = self.session.for_model_edited_with_trailing_notes(
             system_notes,
+            trailing_notes,
             &ContextEditPolicy {
                 enabled: false,
                 ..self.context_edit.clone()
@@ -687,6 +700,30 @@ impl AgentLoop {
         .await
     }
 
+    /// Admit one unattended event/schedule goal round with mutating external
+    /// tool schemas automatically stripped (`GoalAuthoritySource::TriggerWake`).
+    pub async fn run_triggered_goal_round(
+        &mut self,
+        user_input: Value,
+        cancel_check: Option<&dyn Fn() -> bool>,
+        goal_id: wcx_protocol::GoalId,
+        revision: u64,
+        round: u32,
+        event_digest: String,
+    ) -> TurnResult {
+        self.run_turn_with_authority(
+            user_input,
+            cancel_check,
+            crate::goal_tools::GoalAuthoritySource::TriggerWake {
+                goal_id,
+                revision,
+                round,
+                event_digest,
+            },
+        )
+        .await
+    }
+
     async fn run_turn_with_authority(
         &mut self,
         user_input: Value,
@@ -708,6 +745,7 @@ impl AgentLoop {
         self.last_files_touched.clear();
         self.last_failed_tools.clear();
         self.last_recovery_candidates.clear();
+        self.tools.ctx.staged_receipts.borrow_mut().clear();
 
         self.next_turn_id = self.next_turn_id.wrapping_add(1).max(1);
         if matches!(
@@ -858,7 +896,8 @@ impl AgentLoop {
             .count() as u32;
 
         let role = match authority {
-            crate::goal_tools::GoalAuthoritySource::GoalRound { .. } => {
+            crate::goal_tools::GoalAuthoritySource::GoalRound { .. }
+            | crate::goal_tools::GoalAuthoritySource::TriggerWake { .. } => {
                 crate::outcome::TaskRole::GoalRound
             }
             crate::goal_tools::GoalAuthoritySource::DirectHuman => self.task_role,
@@ -871,7 +910,8 @@ impl AgentLoop {
                     crate::agent_state::AuthoritySource::SubagentTask
                 }
             }
-            crate::goal_tools::GoalAuthoritySource::GoalRound { .. } => {
+            crate::goal_tools::GoalAuthoritySource::GoalRound { .. }
+            | crate::goal_tools::GoalAuthoritySource::TriggerWake { .. } => {
                 crate::agent_state::AuthoritySource::GoalRound
             }
         };
@@ -956,6 +996,7 @@ impl AgentLoop {
             recalled_note_ids: self.last_recalled_note_ids.clone(),
             files_touched: self.last_files_touched.clone(),
             file_hashes,
+            receipts: self.tools.ctx.staged_receipts.borrow().clone(),
             workspace_revision: self.state_machine.workspace_revision(),
             usage,
             duration_ms,

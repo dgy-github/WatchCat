@@ -8,6 +8,13 @@ pub(crate) async fn run(args: Args) -> i32 {
             return 1;
         }
     };
+    if args.daemon {
+        if let Err(error) = validate_daemon_cli_config(&cfg, &args) {
+            eprintln!("wcx: {error}");
+            return 1;
+        }
+        return crate::daemon::run_daemon(&args, &cfg).await;
+    }
     if let Some(exit) = early_exit(&cfg, &args).await {
         return exit;
     }
@@ -305,6 +312,19 @@ fn print_outcomes_cli(cfg: &Config, args: &Args) -> i32 {
 
 fn validate_cli_config(cfg: &Config, args: &Args) -> Result<(), String> {
     cfg.validate().map_err(|error| error.to_string())?;
+    validate_permission_mode_arg(args)
+}
+
+fn validate_daemon_cli_config(cfg: &Config, args: &Args) -> Result<(), String> {
+    let mut probe = cfg.clone();
+    if probe.api_key.is_empty() {
+        probe.api_key = "daemon-deferred-per-workspace".to_string();
+    }
+    probe.validate().map_err(|error| error.to_string())?;
+    validate_permission_mode_arg(args)
+}
+
+fn validate_permission_mode_arg(args: &Args) -> Result<(), String> {
     if let Some(mode) = args.permission_mode.as_deref() {
         if !VALID_PERMISSION_MODES.contains(&mode) {
             return Err(format!(
@@ -374,7 +394,7 @@ fn build_registry(
     Ok((runtime, tools, system_prompt, base_prompt))
 }
 
-async fn attach_mcp(
+pub(crate) async fn attach_mcp(
     cfg: &Config,
     enabled: bool,
     tools: &mut wcx_core::ToolRegistry,

@@ -211,11 +211,13 @@ impl Provider for LongFailureProvider {
         self.converged_without_tools.set(tools.is_empty());
         self.saw_convergence_note
             .set(messages.iter().any(|message| {
-                message.get("role").and_then(Value::as_str) == Some("system")
-                    && message
-                        .get("content")
-                        .and_then(Value::as_str)
-                        .is_some_and(|content| content.contains("converge now"))
+                matches!(
+                    message.get("role").and_then(Value::as_str),
+                    Some("tool" | "user" | "system")
+                ) && message
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .is_some_and(|content| content.contains("converge now"))
             }));
         ModelResponse {
             content: "final answer from existing evidence".into(),

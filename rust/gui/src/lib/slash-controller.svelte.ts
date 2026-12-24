@@ -5,7 +5,7 @@ export type SlashCommand = { id: string; label: string; desc: string; run: () =>
 type CustomCommand = { scope: string; name: string; slash: string; path: string };
 type SlashActions = {
   newSession: () => void; forkCurrent: () => void; openModel: () => void; openSettings: () => void;
-  showUsage: () => void; openCheckpoints: () => void; openFiles: () => void; openDiff: () => void;
+  showUsage: () => void; openInbox: () => void; openConnectors: () => void; openCheckpoints: () => void; openFiles: () => void; openDiff: () => void;
   openBranches: () => void; openMemory: () => void; openHistory: () => void; refreshSessions: () => Promise<void>;
   currentThreadId: () => string; currentTitle: () => string; setTitle: (title: string) => void;
   currentWorkspace?: () => string;
@@ -132,6 +132,8 @@ export class SlashController {
       { id: "config", label: "设置", desc: "打开设置面板", run: action.openSettings },
       { id: "usage", label: "用量", desc: "显示本会话 token / 费用", run: action.showUsage },
       { id: "history", label: "会话历史", desc: "打开可继续、分叉和检查的历史会话", run: action.openHistory },
+      { id: "inbox", label: "草稿收件箱", desc: "审阅 .wcx/inbox 待确认草稿并回写采纳 / 改写 / 忽略信号", run: action.openInbox },
+      { id: "connectors", label: "巡检与连接器", desc: "可视化配置目录/邮件/日程连接器与 Schedule / EventWatch 唤醒策略", run: action.openConnectors },
       { id: "rewind", label: "检查点", desc: "查看 / 恢复检查点", run: action.openCheckpoints },
       { id: "files", label: "文件", desc: "浏览 / 预览工作区文件", run: action.openFiles },
       { id: "diff", label: "改动", desc: "查看工作区 diff", run: action.openDiff },

@@ -43,6 +43,7 @@ const ALWAYS_VISIBLE_TOOLS: &[&str] = &[
     "get_goal",
     "create_goal",
     "update_goal",
+    "stage_draft",
     "shell",
     "remember",
     "tool_search",
@@ -222,6 +223,8 @@ pub struct ToolContext {
     pub genome: Rc<Genome>,
     /// Ordered, bounded fragments consumed by the Context provider plugin.
     pub context_entries: Rc<Vec<ContextEntry>>,
+    /// Soft-oracle PA receipts staged during the active turn.
+    pub staged_receipts: Rc<RefCell<Vec<crate::outcome::ActionReceipt>>>,
 }
 
 impl ToolContext {
@@ -256,6 +259,7 @@ impl ToolContext {
             skills: Rc::new(Vec::new()),
             genome: Rc::new(Genome::default()),
             context_entries: Rc::new(Vec::new()),
+            staged_receipts: Rc::new(RefCell::new(Vec::new())),
         }
     }
 
@@ -707,23 +711,55 @@ impl ToolRegistry {
         self.schemas_limited_for_query(query, DEFAULT_VISIBLE_TOOL_LIMIT)
     }
 
+    fn is_unattended_trigger_wake(&self) -> bool {
+        matches!(
+            self.ctx
+                .goal_turn_authority
+                .borrow()
+                .as_ref()
+                .map(|a| &a.source),
+            Some(crate::goal_tools::GoalAuthoritySource::TriggerWake { .. })
+        )
+    }
+
+    fn allowed_in_unattended_wake(tool: &dyn Tool) -> bool {
+        tool.read_only()
+            || matches!(
+                tool.name(),
+                "stage_draft"
+                    | "get_goal"
+                    | "update_goal"
+                    | "update_plan"
+                    | "tool_search"
+                    | "remember"
+            )
+    }
+
     pub fn schemas_limited_for_query(&self, query: &str, limit: usize) -> Vec<Value> {
+        let unattended = self.is_unattended_trigger_wake();
         if self.tools.len() <= limit {
             return self
                 .tools
                 .iter()
+                .filter(|t| !unattended || Self::allowed_in_unattended_wake(t.as_ref()))
                 .map(|t| self.schema_for(t.as_ref()))
                 .collect();
         }
 
         let mut selected: HashSet<String> = HashSet::new();
+        let is_allowed_name = |name: &str| -> bool {
+            !unattended
+                || self
+                    .get(name)
+                    .is_some_and(|t| Self::allowed_in_unattended_wake(t.as_ref()))
+        };
         for name in ALWAYS_VISIBLE_TOOLS {
-            if self.by_name.contains_key(*name) {
+            if self.by_name.contains_key(*name) && is_allowed_name(name) {
                 selected.insert((*name).to_string());
             }
         }
         for name in self.ctx.tool_hints.borrow().iter() {
-            if self.by_name.contains_key(name) {
+            if self.by_name.contains_key(name) && is_allowed_name(name) {
                 selected.insert(name.clone());
             }
         }
@@ -734,7 +770,7 @@ impl ToolRegistry {
             .tool_catalog
             .borrow()
             .iter()
-            .filter(|e| !selected.contains(&e.name))
+            .filter(|e| !selected.contains(&e.name) && is_allowed_name(&e.name))
             .map(|e| (catalog_score(e, &q), e.name.clone()))
             .collect();
         scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
@@ -749,7 +785,7 @@ impl ToolRegistry {
 
         self.tools
             .iter()
-            .filter(|t| selected.contains(t.name()))
+            .filter(|t| selected.contains(t.name()) && (!unattended || Self::allowed_in_unattended_wake(t.as_ref())))
             .map(|t| self.schema_for(t.as_ref()))
             .collect()
     }

@@ -33,6 +33,10 @@ export type OutcomeReportSummary = {
     memory_rank_changed: number;
     routing_observed: number;
     routing_would_upgrade: number;
+    proactive_observed?: number;
+    proactive_accepted?: number;
+    proactive_dismissed?: number;
+    proactive_would_suppress_categories?: number;
   };
   baseline: {
     days_observed: number;

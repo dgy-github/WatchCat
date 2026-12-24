@@ -55,8 +55,9 @@ impl TaskRole {
     }
 }
 
-/// Deterministic task category. `Chat` turns (no tool calls and no code/command
-/// deliverables) are tracked separately and excluded from the engineering ACR denominator.
+/// Deterministic task category across Personal Agent and Coding workflows.
+/// `Chat` turns (no tool calls and no deliverables) are tracked separately and
+/// excluded from the primary ACR denominator.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TaskCategory {
@@ -67,6 +68,10 @@ pub enum TaskCategory {
     Build,
     Docs,
     Explain,
+    CommsDraft,
+    Schedule,
+    Triage,
+    Research,
     Chat,
     Other,
 }
@@ -81,6 +86,10 @@ impl TaskCategory {
             Self::Build => "build",
             Self::Docs => "docs",
             Self::Explain => "explain",
+            Self::CommsDraft => "comms_draft",
+            Self::Schedule => "schedule",
+            Self::Triage => "triage",
+            Self::Research => "research",
             Self::Chat => "chat",
             Self::Other => "other",
         }
@@ -92,6 +101,70 @@ impl TaskCategory {
         let q = query.trim().to_lowercase();
         if tools_used.is_empty() && !has_deliverable {
             return Self::Chat;
+        }
+        let has_code_edit_tool = tools_used.iter().any(|t| {
+            matches!(
+                t.as_str(),
+                "write_file" | "edit_file" | "apply_patch" | "multi_edit" | "str_replace_editor"
+            )
+        });
+        if tools_used.iter().any(|t| t == "stage_draft")
+            || (!has_code_edit_tool
+                && contains_term_any(
+                    &q,
+                    &[
+                        "email",
+                        "draft",
+                        "reply",
+                        "inbox reply",
+                        "邮件",
+                        "草稿",
+                        "回信",
+                        "起草",
+                        "メール",
+                        "下書き",
+                    ],
+                ))
+        {
+            return Self::CommsDraft;
+        }
+        if !has_code_edit_tool
+            && contains_term_any(
+                &q,
+                &[
+                    "calendar",
+                    "schedule",
+                    "meeting",
+                    "appointment",
+                    "reschedule",
+                    "日程",
+                    "日历",
+                    "排期",
+                    "会议",
+                    "提醒",
+                    "予定",
+                    "カレンダー",
+                ],
+            )
+        {
+            return Self::Schedule;
+        }
+        if !has_code_edit_tool
+            && contains_term_any(
+                &q,
+                &[
+                    "triage",
+                    "digest",
+                    "briefing",
+                    "unread",
+                    "收件箱",
+                    "简报",
+                    "每日汇总",
+                    "巡检",
+                ],
+            )
+        {
+            return Self::Triage;
         }
         let has_feature_cue = contains_term_any(
             &q,
@@ -217,13 +290,15 @@ impl TaskCategory {
         if has_feature_cue {
             return Self::Feature;
         }
-        if tools_used.iter().any(|t| {
-            matches!(
-                t.as_str(),
-                "write_file" | "edit_file" | "apply_patch" | "multi_edit"
-            )
-        }) {
+        if has_code_edit_tool {
             return Self::Feature;
+        }
+        if tools_used
+            .iter()
+            .any(|t| matches!(t.as_str(), "web_search" | "web_fetch"))
+            || contains_term_any(&q, &["research", "调研", "检索", "リサーチ"])
+        {
+            return Self::Research;
         }
         Self::Other
     }
@@ -245,6 +320,43 @@ pub struct RouteKey {
     /// the original bucket of fresh samples.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub initial_complexity: Option<String>,
+}
+
+/// Cross-domain PA action receipt for lazy soft-oracle reconciliation when no
+/// compiler or unit test exists (staged drafts, external state changes, cards).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ActionReceipt {
+    DraftStaged {
+        draft_id: String,
+        channel: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_ref: Option<String>,
+        draft_hash: String,
+        char_len: usize,
+    },
+    StateMutation {
+        resource_ref: String,
+        before_fingerprint: String,
+        after_fingerprint: String,
+    },
+    ProactiveCard {
+        card_id: String,
+        action_kind: String,
+    },
+}
+
+/// Attention-aware Personal Agent delivery posture driven by a category's
+/// 60-point singularity status and historical dismissal rate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeliveryPosture {
+    /// Silent collection folded into scheduled daily/weekly digests.
+    L0Digest,
+    /// Pre-researched draft or one-click confirmation card (default before singularity).
+    L1StagedDraft,
+    /// Bounded auto-execution for reversible actions once the category crosses singularity.
+    L2BoundedAuto,
 }
 
 /// Complete record of a single turn's execution outcome.
@@ -278,6 +390,9 @@ pub struct TaskOutcome {
     /// Post-turn content hashes of `files_touched` for I5 manual-edit detection.
     #[serde(default)]
     pub file_hashes: BTreeMap<String, String>,
+    /// Soft-oracle PA receipts (staged drafts, calendar/task mutations, proactive cards).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub receipts: Vec<ActionReceipt>,
     pub workspace_revision: Option<String>,
     pub usage: Usage,
     pub duration_ms: u64,
@@ -299,10 +414,17 @@ pub enum FollowupSignal {
         inferred: bool,
         note: Option<String>,
     },
-    /// User restored a checkpoint after the turn.
+    /// User restored a checkpoint or reverted an external state change after the turn.
     Rollback { checkpoint_id: Option<String> },
-    /// User manually edited one or more `files_touched` before the next turn.
+    /// User manually edited `files_touched` or heavily rewrote a staged draft.
     ManualEdit { files: Vec<String> },
+    /// User dismissed or discarded a proactive card / staged draft (anti-fatigue signal).
+    Dismissed {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        card_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
     /// Explicit user rating via `/outcome good|bad [note]`, GUI thumbs, or A/B accept.
     Label { good: bool, note: Option<String> },
 }
@@ -385,6 +507,16 @@ pub struct ShadowSummary {
     /// on the route actually taken (the baseline an upgrade must beat).
     pub routing_would_upgrade_determined: usize,
     pub routing_would_upgrade_strict_successes: usize,
+    /// Tasks with PA soft-oracle receipts (drafts / proactive cards) and a resolved followup.
+    #[serde(default)]
+    pub proactive_observed: usize,
+    #[serde(default)]
+    pub proactive_accepted: usize,
+    #[serde(default)]
+    pub proactive_dismissed: usize,
+    /// Categories where dismissal rate >= 50% (n >= 5) so `on` mode would downgrade to L0 digest.
+    #[serde(default)]
+    pub proactive_would_suppress_categories: usize,
 }
 
 /// Full report returned by `wcx --outcomes`.
@@ -484,16 +616,121 @@ fn singularity_status(slice: &OutcomeSliceReport) -> SingularityStatus {
     }
 }
 
+/// Recommend the PA delivery posture for a category from its 60-point
+/// singularity status, action reversibility, and observed dismissal rate.
+pub fn recommend_delivery_posture(
+    singularity: &SingularityStatus,
+    reversible: bool,
+    dismissal_rate: f64,
+) -> DeliveryPosture {
+    if dismissal_rate >= 0.50 {
+        DeliveryPosture::L0Digest
+    } else if reversible && singularity.reached {
+        DeliveryPosture::L2BoundedAuto
+    } else {
+        DeliveryPosture::L1StagedDraft
+    }
+}
+
+/// Normalized character-level edit distance in `[0.0, 1.0]`.
+/// Inputs longer than 4,096 chars are prefix-sampled to keep latency O(1) bounded.
+pub fn normalized_edit_distance(a: &str, b: &str) -> f64 {
+    const MAX_CHARS: usize = 4_096;
+    let a_chars: Vec<char> = a.trim().chars().take(MAX_CHARS).collect();
+    let b_chars: Vec<char> = b.trim().chars().take(MAX_CHARS).collect();
+    let max_len = a_chars.len().max(b_chars.len());
+    if max_len == 0 {
+        return 0.0;
+    }
+    if a_chars == b_chars {
+        return 0.0;
+    }
+    let mut prev: Vec<usize> = (0..=b_chars.len()).collect();
+    let mut curr = vec![0usize; b_chars.len() + 1];
+    for (i, &ca) in a_chars.iter().enumerate() {
+        curr[0] = i + 1;
+        for (j, &cb) in b_chars.iter().enumerate() {
+            let cost = usize::from(ca != cb);
+            curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    (prev[b_chars.len()] as f64 / max_len as f64).clamp(0.0, 1.0)
+}
+
+/// Reconcile a staged PA draft against the final text sent by the user (or `None` if discarded).
+/// Minor edits (`<= 10%`) count as `Accepted`; rewrites (`> 10%`) count as `ManualEdit`;
+/// discarded drafts count as `Dismissed`.
+pub fn reconcile_draft_receipt(
+    draft_id: &str,
+    staged_text: &str,
+    final_sent_text: Option<&str>,
+) -> FollowupSignal {
+    match final_sent_text {
+        None => FollowupSignal::Dismissed {
+            card_id: Some(draft_id.to_string()),
+            reason: Some("draft_discarded".to_string()),
+        },
+        Some(sent) => {
+            let dist = normalized_edit_distance(staged_text, sent);
+            if dist <= 0.10 {
+                FollowupSignal::Accepted
+            } else {
+                FollowupSignal::ManualEdit {
+                    files: vec![format!("draft:{draft_id}")],
+                }
+            }
+        }
+    }
+}
+
+/// Reconcile an external state mutation receipt (e.g., calendar slot or todo state)
+/// against a later observed resource fingerprint.
+pub fn reconcile_state_receipt(
+    resource_ref: &str,
+    before_fingerprint: &str,
+    after_fingerprint: &str,
+    observed_fingerprint: &str,
+) -> FollowupSignal {
+    if before_fingerprint != after_fingerprint && observed_fingerprint == before_fingerprint {
+        FollowupSignal::Rollback {
+            checkpoint_id: Some(format!("state:{resource_ref}")),
+        }
+    } else if observed_fingerprint == after_fingerprint {
+        FollowupSignal::Accepted
+    } else {
+        FollowupSignal::ManualEdit {
+            files: vec![format!("state:{resource_ref}")],
+        }
+    }
+}
+
 fn shadow_summary(
     primary: &[&TaskOutcome],
     followup_map: &BTreeMap<String, Vec<OutcomeFollowup>>,
 ) -> ShadowSummary {
     let mut summary = ShadowSummary::default();
+    let mut cat_proactive: BTreeMap<TaskCategory, (usize, usize)> = BTreeMap::new();
     for o in primary {
         if let Some(changed) = o.memory_rank_changed {
             summary.memory_observed += 1;
             if changed {
                 summary.memory_rank_changed += 1;
+            }
+        }
+        let fups = followup_map.get(&o.task_id).map(|v| v.as_slice()).unwrap_or(&[]);
+        let has_dismissed = fups
+            .iter()
+            .any(|f| matches!(f.signal, FollowupSignal::Dismissed { .. }));
+        if (!o.receipts.is_empty() || has_dismissed) && !fups.is_empty() {
+            summary.proactive_observed += 1;
+            let entry = cat_proactive.entry(o.category).or_default();
+            entry.0 += 1;
+            if has_dismissed {
+                summary.proactive_dismissed += 1;
+                entry.1 += 1;
+            } else if followup_polarity(fups) == Some(true) {
+                summary.proactive_accepted += 1;
             }
         }
         let Some(route) = &o.route else {
@@ -504,7 +741,7 @@ fn shadow_summary(
             continue;
         }
         summary.routing_would_upgrade += 1;
-        let eval = evaluate_task(o, followup_map.get(&o.task_id).map(|v| v.as_slice()));
+        let eval = evaluate_task(o, Some(fups));
         if eval.determined {
             summary.routing_would_upgrade_determined += 1;
             if eval.strict_pass {
@@ -512,6 +749,10 @@ fn shadow_summary(
             }
         }
     }
+    summary.proactive_would_suppress_categories = cat_proactive
+        .values()
+        .filter(|&&(obs, dism)| obs >= 5 && (dism as f64 / obs as f64) >= 0.50)
+        .count();
     summary
 }
 
@@ -812,6 +1053,7 @@ pub fn append_outcome_followup(
         FollowupSignal::Correction { .. } => "correction",
         FollowupSignal::Rollback { .. } => "rollback",
         FollowupSignal::ManualEdit { .. } => "manual_edit",
+        FollowupSignal::Dismissed { .. } => "dismissed",
         FollowupSignal::Label { .. } => "label",
     };
     let event_id = format!(
@@ -987,7 +1229,8 @@ pub fn followup_polarity(followups: &[OutcomeFollowup]) -> Option<bool> {
             }
             FollowupSignal::Correction { .. }
             | FollowupSignal::Rollback { .. }
-            | FollowupSignal::ManualEdit { .. } => verdict = Some(false),
+            | FollowupSignal::ManualEdit { .. }
+            | FollowupSignal::Dismissed { .. } => verdict = Some(false),
             FollowupSignal::Label { .. } => {}
         }
     }
@@ -1295,6 +1538,7 @@ fn evaluate_task(outcome: &TaskOutcome, followups: Option<&[OutcomeFollowup]>) -
     let mut has_label = false;
     let mut has_rollback = false;
     let mut has_manual_edit = false;
+    let mut has_dismissed = false;
     let mut has_correction = false;
     let mut inferred_correction = false;
 
@@ -1303,6 +1547,7 @@ fn evaluate_task(outcome: &TaskOutcome, followups: Option<&[OutcomeFollowup]>) -
             FollowupSignal::Accepted => {}
             FollowupSignal::Rollback { .. } => has_rollback = true,
             FollowupSignal::ManualEdit { .. } => has_manual_edit = true,
+            FollowupSignal::Dismissed { .. } => has_dismissed = true,
             FollowupSignal::Correction { inferred, .. } => {
                 has_correction = true;
                 if *inferred {
@@ -1324,7 +1569,7 @@ fn evaluate_task(outcome: &TaskOutcome, followups: Option<&[OutcomeFollowup]>) -
     if has_rollback {
         interventions += 1;
     }
-    if has_manual_edit {
+    if has_manual_edit || has_dismissed {
         interventions += 1;
     }
     if has_correction || explicit_bad {
@@ -1480,7 +1725,9 @@ pub fn build_outcome_report(
     let mut primary_non_chat: Vec<&TaskOutcome> = Vec::new();
 
     for o in outcomes {
-        if o.role != TaskRole::Primary {
+        let is_proactive_goal_deliverable =
+            o.role == TaskRole::GoalRound && !o.receipts.is_empty();
+        if o.role != TaskRole::Primary && !is_proactive_goal_deliverable {
             worker_turns_excluded += 1;
             continue;
         }
@@ -1643,6 +1890,15 @@ pub fn format_outcome_report(report: &OutcomeReport) -> String {
         sh.routing_would_upgrade_strict_successes,
         sh.routing_would_upgrade_determined
     ));
+    if sh.proactive_observed > 0 {
+        lines.push(format!(
+            "  proactive: accepted={}, dismissed={}/{} (categories flagged for L0 suppression: {})",
+            sh.proactive_accepted,
+            sh.proactive_dismissed,
+            sh.proactive_observed,
+            sh.proactive_would_suppress_categories
+        ));
+    }
     let b = &report.baseline;
     let verdict = |ready: bool| {
         if ready {

@@ -17,6 +17,7 @@ pub mod context_store;
 pub mod context_trace;
 pub mod custom_commands;
 pub mod editor_tool;
+pub mod event_connectors;
 pub mod genome;
 pub mod goal_tools;
 pub mod hooks;
@@ -79,8 +80,15 @@ pub use custom_commands::{
     parse_custom_command_query, resolve_custom_command, CustomCommandQuery, CustomCommandSummary,
 };
 pub use editor_tool::StrReplaceEditorTool;
+pub use event_connectors::{
+    enqueue_workspace_trigger_event, list_workspace_connectors, parse_rfc5322_eml,
+    parse_rfc5545_ics, poll_workspace_connectors, remove_workspace_connector,
+    upsert_workspace_connector, ConnectorCursor, ConnectorPollReport, ConnectorSpec,
+    ConnectorStatusView, FeedTransport, LocalOnlyFeedTransport, ManageConnectorsTool,
+    ParsedCalendarEvent, ParsedEmailItem,
+};
 pub use genome::Genome;
-pub use goal_tools::{GoalAuthoritySource, GoalToolService, GoalTurnAuthority};
+pub use goal_tools::{GoalAuthoritySource, GoalToolService, GoalTurnAuthority, StageDraftTool};
 pub use hooks::{HookEvent, HookOutcome};
 pub use instruction_state::{
     Instruction, InstructionLedger, InstructionStatus, Origin as InstructionOrigin, Polarity,
@@ -109,11 +117,13 @@ pub use orchestrator_runner::{HarnessAgentRunner, HarnessRunnerEvent};
 pub use outcome::{
     append_checkpoint_restore, append_outcome_followup, append_task_outcome, build_outcome_report,
     followup_polarity, followups_for_task, format_outcome_report, latest_primary_outcome,
-    load_outcomes_and_followups, now_millis, outcome_by_task_id, parse_since_duration_ms,
-    primary_outcomes_for_session, record_checkpoint_rollback, record_followup, wilson_ci,
-    workspace_events_db_path, BaselineReadiness, CategorySingularity, FollowupSignal,
-    MemoryFeedback, OutcomeFollowup, OutcomeReport, OutcomeSliceReport, RouteKey, RoutingStats,
-    ShadowSummary, SingularityStatus, TaskCategory, TaskOutcome, TaskRole, WilsonCi,
+    load_outcomes_and_followups, normalized_edit_distance, now_millis, outcome_by_task_id,
+    parse_since_duration_ms, primary_outcomes_for_session, recommend_delivery_posture,
+    reconcile_draft_receipt, reconcile_state_receipt, record_checkpoint_rollback, record_followup,
+    wilson_ci, workspace_events_db_path, ActionReceipt, BaselineReadiness, CategorySingularity,
+    DeliveryPosture, FollowupSignal, MemoryFeedback, OutcomeFollowup, OutcomeReport,
+    OutcomeSliceReport, RouteKey, RoutingStats, ShadowSummary, SingularityStatus, TaskCategory,
+    TaskOutcome, TaskRole, WilsonCi,
 };
 pub use plugins::{
     discover_codex_apps, discover_codex_hooks, discover_codex_mcp_servers, discover_marketplaces,

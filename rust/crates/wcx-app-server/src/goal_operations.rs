@@ -52,6 +52,31 @@ pub(crate) fn dispatch<S: ThreadStore>(
                 Ok(())
             },
         ),
+        ClientRequest::GoalConfigureWake {
+            thread_id,
+            goal,
+            wake_policy,
+            max_rounds_per_day,
+        } => {
+            wcx_protocol::validate_wake_policy(&wake_policy)
+                .map_err(AppServerError::InvalidRequest)?;
+            if max_rounds_per_day == Some(0) {
+                return invalid("max_rounds_per_day must be at least 1 when provided");
+            }
+            mutate(
+                server,
+                thread_id,
+                goal,
+                ActivationUpdate::Disarm,
+                |current, now| {
+                    require_not_complete(current)?;
+                    current.wake_policy = wake_policy;
+                    current.max_rounds_per_day = max_rounds_per_day;
+                    advance(current, now);
+                    Ok(())
+                },
+            )
+        }
         ClientRequest::GoalPause { thread_id, goal } => mutate(
             server,
             thread_id,
@@ -128,7 +153,8 @@ pub(crate) fn dispatch<S: ThreadStore>(
             goal,
             round,
             prompt,
-        } => start_round(server, thread_id, turn_id, goal, round, prompt),
+            event_digest,
+        } => start_round(server, thread_id, turn_id, goal, round, prompt, event_digest),
         _ => unreachable!("goal dispatcher received another request"),
     }
 }
@@ -140,6 +166,7 @@ fn start_round<S: ThreadStore>(
     expected: GoalRef,
     round: u32,
     prompt: String,
+    event_digest: Option<String>,
 ) -> Result<DispatchOutcome, AppServerError> {
     if prompt.trim().is_empty() {
         return invalid("goal round prompt must not be empty");
@@ -155,6 +182,7 @@ fn start_round<S: ThreadStore>(
             goal_id: expected.id.clone(),
             revision: expected.revision,
             round,
+            event_digest,
         }],
         started_at,
         completed_at: None,
@@ -222,6 +250,11 @@ fn create<S: ThreadStore>(
         blocked_reason: None,
         max_goal_rounds,
         rounds_started: 0,
+        wake_policy: Default::default(),
+        max_rounds_per_day: None,
+        rounds_started_today: 0,
+        quota_day_utc: None,
+        last_event_digest: None,
         created_at: now,
         updated_at: now,
     };

@@ -666,61 +666,65 @@ async fn request_model(
             .to_string(),
     );
     notes.extend(prompt.runtime_notes.clone());
+
+    let mut trailing_notes = Vec::new();
     if prompt.deliverable.is_some() && !deliverable_ready {
-        notes.push(
+        trailing_notes.push(
             "The user explicitly requested a generated PDF deliverable. Do not finish with research or Markdown only. Create or update a valid PDF file in this workspace during this turn, verify it, and include its path in the final answer. An unchanged PDF from an earlier turn does not satisfy this request."
                 .to_string(),
         );
     }
     if state.deliverable_finish_rejections > 0 {
-        notes.push(format!(
+        trailing_notes.push(format!(
             "Your previous attempt to finish was rejected because no new or updated valid PDF existed. Stop further research and produce the requested PDF now (rejected attempts: {}).",
             state.deliverable_finish_rejections
         ));
     }
     if state.tool_failures >= 4 {
-        notes.push(format!(
+        trailing_notes.push(format!(
             "Tool attempts have failed {} times in this turn. Do not repeat the same command syntax or search route; switch to a known-compatible method and use evidence already collected.",
             state.tool_failures
         ));
     }
     if state.tools_used.len() >= SOFT_CONVERGENCE_TOOL_CALLS {
-        notes.push(
+        trailing_notes.push(
             "The turn has crossed the soft tool-call limit. Stop opening new research branches; close only essential gaps and prepare the final answer from existing evidence."
                 .to_string(),
         );
     }
     if force_convergence {
-        notes.push(
+        trailing_notes.push(
             "Too many tool calls and failures have accumulated. You have no tools for this call: converge now and provide the best final answer from existing evidence, clearly noting any remaining uncertainty."
                 .to_string(),
         );
     }
     if has_unfinished_plan(agent) {
-        notes.push(
+        trailing_notes.push(
             "The active plan still has pending or in-progress steps. Continue executing it and update the plan; do not end with only a progress report."
                 .to_string(),
         );
     }
     if state.consecutive_empty_responses > 0 {
-        notes.push(
+        trailing_notes.push(
             "Your previous response was empty. Continue the task with a tool call or a non-empty response."
                 .to_string(),
         );
     }
     if state.consecutive_transport_errors > 0 {
-        notes.push(format!(
+        trailing_notes.push(format!(
             "The previous model request failed before a response arrived. Continue the same user request without asking them to repeat it (transport retries: {}).",
             state.consecutive_transport_errors
         ));
     }
     if state.text_tool_call_responses > 0 {
-        notes.push(
+        trailing_notes.push(
             "Your previous response wrote tool calls as DSML text. That text was not executed. Use the provided native tool_calls interface to call tools; do not serialize tool invocations in assistant content or claim that files were inspected."
                 .to_string(),
         );
     }
-    let (response, edit_stats) = agent.call_model(&schemas, &notes, sink).await;
+    let (response, edit_stats) = agent
+        .call_model_with_trailing(&schemas, &notes, &trailing_notes, sink)
+        .await;
     add_usage(&mut state.usage, &response.usage);
     trace::model_response(iteration, &response, &edit_stats);
     response

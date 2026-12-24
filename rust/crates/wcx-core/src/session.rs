@@ -710,9 +710,21 @@ impl Session {
         system_notes: &[String],
         policy: &ContextEditPolicy,
     ) -> ContextMessages {
+        self.for_model_edited_with_trailing_notes(system_notes, &[], policy)
+    }
+
+    /// Build the provider view while keeping dynamic per-iteration warnings at
+    /// the tail of the latest `tool` / `user` message so the multi-turn
+    /// `system + static_notes + history` prefix stays 100% byte-stable for KV cache.
+    pub fn for_model_edited_with_trailing_notes(
+        &self,
+        system_notes: &[String],
+        trailing_notes: &[String],
+        policy: &ContextEditPolicy,
+    ) -> ContextMessages {
         let (body, mut stats) = self.edited_body(system_notes, policy);
 
-        let mut out = Vec::with_capacity(self.messages.len() + 1);
+        let mut out = Vec::with_capacity(self.messages.len() + 2);
         out.push(json!({"role": "system", "content": self.system}));
         for note in system_notes {
             if !note.trim().is_empty() {
@@ -723,6 +735,52 @@ impl Session {
             strip_internal_fields(&mut message);
             message
         }));
+
+        let active_trailing: Vec<&str> = trailing_notes
+            .iter()
+            .map(String::as_str)
+            .filter(|n| !n.trim().is_empty())
+            .collect();
+        if !active_trailing.is_empty() {
+            let reminder = format!(
+                "\n\n<runtime_reminder>\n{}\n</runtime_reminder>",
+                active_trailing.join("\n")
+            );
+            let mut attached = false;
+            if let Some(last) = out.last_mut() {
+                let is_tail_carrier = matches!(
+                    last.get("role").and_then(Value::as_str),
+                    Some("tool" | "user")
+                );
+                if is_tail_carrier {
+                    if let Some(existing) = last.get("content").and_then(Value::as_str) {
+                        let combined = format!("{existing}{reminder}");
+                        if let Some(obj) = last.as_object_mut() {
+                            obj.insert("content".into(), Value::String(combined));
+                            attached = true;
+                        }
+                    } else if let Some(parts) =
+                        last.get_mut("content").and_then(Value::as_array_mut)
+                    {
+                        parts.push(json!({
+                            "type": "text",
+                            "text": format!(
+                                "<runtime_reminder>\n{}\n</runtime_reminder>",
+                                active_trailing.join("\n")
+                            ),
+                        }));
+                        attached = true;
+                    }
+                }
+            }
+            if !attached {
+                out.push(json!({
+                    "role": "user",
+                    "content": format!("<runtime_reminder>\n{}\n</runtime_reminder>", active_trailing.join("\n")),
+                }));
+            }
+        }
+
         stats.edited_chars = out.iter().map(json_chars).sum();
         ContextMessages {
             messages: out,

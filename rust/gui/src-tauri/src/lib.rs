@@ -46,7 +46,7 @@ use wcx_protocol::{
     Turn, TurnId, TurnStatus,
 };
 use wcx_thread_store::{default_thread_store_path, JsonThreadStore};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
 
@@ -1159,6 +1159,13 @@ impl AppServerAdapter for GuiAppServerAdapter<'_> {
                 goal: goal.clone(),
             })
             .map_err(|_| "长期目标执行队列不可用".to_string())
+    }
+
+    fn arm_background_goal(&self, _thread_id: &ThreadId, _goal: &GoalRef) -> Result<(), String> {
+        self.state
+            .tx
+            .send(Command::WakeDaemonTick)
+            .map_err(|_| "后台巡检守护队列不可用".to_string())
     }
 
     fn runtime_status(&self) -> Result<serde_json::Value, String> {
@@ -3649,6 +3656,520 @@ fn memory_review(
     })
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct InboxDraftCardDisk {
+    draft_id: String,
+    channel: String,
+    title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    target_ref: Option<String>,
+    body: String,
+    draft_hash: String,
+    char_len: usize,
+    created_at_ms: u64,
+    status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    final_body: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    edit_distance: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    resolved_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    followup_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    dismiss_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    linked_task_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InboxDraftView {
+    pub draft_id: String,
+    pub channel: String,
+    pub title: String,
+    pub target_ref: Option<String>,
+    pub body: String,
+    pub draft_hash: String,
+    pub char_len: usize,
+    pub created_at_ms: u64,
+    pub status: String,
+    pub final_body: Option<String>,
+    pub edit_distance: Option<f64>,
+    pub resolved_at_ms: Option<u64>,
+    pub followup_kind: Option<String>,
+    pub dismiss_reason: Option<String>,
+    pub linked_task_id: Option<String>,
+}
+
+impl From<InboxDraftCardDisk> for InboxDraftView {
+    fn from(card: InboxDraftCardDisk) -> Self {
+        Self {
+            draft_id: card.draft_id,
+            channel: card.channel,
+            title: card.title,
+            target_ref: card.target_ref,
+            body: card.body,
+            draft_hash: card.draft_hash,
+            char_len: card.char_len,
+            created_at_ms: card.created_at_ms,
+            status: card.status,
+            final_body: card.final_body,
+            edit_distance: card.edit_distance,
+            resolved_at_ms: card.resolved_at_ms,
+            followup_kind: card.followup_kind,
+            dismiss_reason: card.dismiss_reason,
+            linked_task_id: card.linked_task_id,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InboxResolveResponse {
+    pub item: InboxDraftView,
+    pub followup_recorded: bool,
+    pub linked_task_id: Option<String>,
+    pub followup_kind: String,
+    pub edit_distance: Option<f64>,
+    pub summary: String,
+}
+
+fn validate_inbox_draft_id(draft_id: &str) -> Result<&str, String> {
+    let trimmed = draft_id.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 {
+        return Err("草稿 ID 无效".to_string());
+    }
+    if trimmed.contains("..")
+        || !trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return Err(format!("草稿 ID 含非法字符：{trimmed}"));
+    }
+    Ok(trimmed)
+}
+
+fn draft_receipt_task_map(outcomes: &[wcx_core::TaskOutcome]) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    for outcome in outcomes {
+        for receipt in &outcome.receipts {
+            if let wcx_core::ActionReceipt::DraftStaged { draft_id, .. } = receipt {
+                map.insert(draft_id.clone(), outcome.task_id.clone());
+            }
+        }
+    }
+    map
+}
+
+fn find_outcome_for_draft(
+    outcomes: &[wcx_core::TaskOutcome],
+    draft_id: &str,
+    fallback_task_id: Option<&str>,
+) -> Option<wcx_core::TaskOutcome> {
+    if let Some(found) = outcomes.iter().rev().find(|outcome| {
+        outcome.receipts.iter().any(|receipt| {
+            matches!(
+                receipt,
+                wcx_core::ActionReceipt::DraftStaged { draft_id: id, .. } if id == draft_id
+            )
+        })
+    }) {
+        return Some(found.clone());
+    }
+    let tid = fallback_task_id.map(str::trim).filter(|s| !s.is_empty())?;
+    outcomes
+        .iter()
+        .rev()
+        .find(|outcome| outcome.task_id == tid)
+        .cloned()
+}
+
+fn list_workspace_inbox_drafts(
+    workspace: &Path,
+    status_filter: Option<&str>,
+) -> Result<Vec<InboxDraftView>, String> {
+    let inbox_dir = workspace.join(".wcx").join("inbox");
+    if !inbox_dir.exists() {
+        return Ok(Vec::new());
+    }
+    let db_path = wcx_core::workspace_events_db_path(workspace, None);
+    let receipt_tasks = if db_path.exists() {
+        wcx_core::ContextStore::open(db_path)
+            .and_then(|store| wcx_core::load_outcomes_and_followups(&store, None))
+            .map(|(outcomes, _)| draft_receipt_task_map(&outcomes))
+            .unwrap_or_default()
+    } else {
+        HashMap::new()
+    };
+
+    let filter_mode = status_filter
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_else(|| "all".to_string());
+    let entries = fs::read_dir(&inbox_dir)
+        .map_err(|err| format!("读取 .wcx/inbox 目录失败：{err}"))?;
+    let mut items = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+            continue;
+        }
+        let Ok(raw) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(mut card) = serde_json::from_str::<InboxDraftCardDisk>(&raw) else {
+            continue;
+        };
+        if card.linked_task_id.is_none() {
+            if let Some(task_id) = receipt_tasks.get(&card.draft_id) {
+                card.linked_task_id = Some(task_id.clone());
+            }
+        }
+        let keep = match filter_mode.as_str() {
+            "pending" => card.status == "pending_review",
+            "resolved" => card.status != "pending_review",
+            _ => true,
+        };
+        if keep {
+            items.push(InboxDraftView::from(card));
+        }
+    }
+    items.sort_by(|a, b| {
+        b.created_at_ms
+            .cmp(&a.created_at_ms)
+            .then_with(|| b.draft_id.cmp(&a.draft_id))
+    });
+    Ok(items)
+}
+
+fn resolve_workspace_inbox_draft(
+    workspace: &Path,
+    feedback_memory_mode: &str,
+    draft_id: &str,
+    action: &str,
+    edited_body: Option<String>,
+    reason: Option<String>,
+) -> Result<InboxResolveResponse, String> {
+    let valid_id = validate_inbox_draft_id(draft_id)?;
+    let draft_path = workspace
+        .join(".wcx")
+        .join("inbox")
+        .join(format!("{valid_id}.json"));
+    if !draft_path.is_file() {
+        return Err(format!("找不到待处理草稿：{valid_id}"));
+    }
+    let raw = fs::read_to_string(&draft_path)
+        .map_err(|err| format!("读取草稿文件失败：{err}"))?;
+    let mut card: InboxDraftCardDisk = serde_json::from_str(&raw)
+        .map_err(|err| format!("解析草稿 JSON 失败：{err}"))?;
+
+    let now_ms = wcx_core::now_millis();
+    let normalized_action = action.trim().to_ascii_lowercase();
+    let (signal, followup_kind, edit_distance) = match normalized_action.as_str() {
+        "accept" => {
+            let final_text = edited_body.unwrap_or_else(|| card.body.clone());
+            if final_text.trim().is_empty() {
+                return Err("采纳内容不能为空；如需放弃草稿请选择忽略（Dismiss）".to_string());
+            }
+            let dist = wcx_core::normalized_edit_distance(&card.body, &final_text);
+            let sig = wcx_core::reconcile_draft_receipt(valid_id, &card.body, Some(&final_text));
+            let (status_str, kind_str) = match &sig {
+                wcx_core::FollowupSignal::Accepted => ("accepted", "accepted"),
+                _ => ("edited_accepted", "manual_edit"),
+            };
+            card.status = status_str.to_string();
+            card.final_body = Some(final_text);
+            card.edit_distance = Some(dist);
+            card.resolved_at_ms = Some(now_ms);
+            card.followup_kind = Some(kind_str.to_string());
+            card.dismiss_reason = None;
+            (sig, kind_str.to_string(), Some(dist))
+        }
+        "dismiss" => {
+            let clean_reason = reason
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let sig = wcx_core::FollowupSignal::Dismissed {
+                card_id: Some(valid_id.to_string()),
+                reason: clean_reason
+                    .clone()
+                    .or_else(|| Some("inbox_dismissed".to_string())),
+            };
+            card.status = "dismissed".to_string();
+            card.resolved_at_ms = Some(now_ms);
+            card.followup_kind = Some("dismissed".to_string());
+            card.dismiss_reason = clean_reason;
+            card.edit_distance = None;
+            (sig, "dismissed".to_string(), None)
+        }
+        other => {
+            return Err(format!(
+                "未知收件箱动作：{other}（仅支持 accept 或 dismiss）"
+            ));
+        }
+    };
+
+    let db_path = wcx_core::workspace_events_db_path(workspace, None);
+    if let Some(parent) = db_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let store = wcx_core::ContextStore::open(db_path)?;
+    let (outcomes, _) = wcx_core::load_outcomes_and_followups(&store, None)?;
+    let matched_outcome =
+        find_outcome_for_draft(&outcomes, valid_id, card.linked_task_id.as_deref());
+
+    let mut followup_recorded = false;
+    if let Some(target_outcome) = &matched_outcome {
+        card.linked_task_id = Some(target_outcome.task_id.clone());
+        let memory = MemoryStore::new(workspace.join(".wcx").join("memory"));
+        wcx_core::record_followup(
+            &store,
+            &workspace.to_string_lossy(),
+            target_outcome,
+            signal,
+            Some(wcx_core::MemoryFeedback {
+                store: &memory,
+                mode: feedback_memory_mode,
+            }),
+        )?;
+        followup_recorded = true;
+    }
+
+    let updated_json = serde_json::to_string_pretty(&card)
+        .map_err(|err| format!("序列化草稿状态失败：{err}"))?;
+    fs::write(&draft_path, updated_json)
+        .map_err(|err| format!("写入草稿状态失败：{err}"))?;
+
+    let task_suffix = if followup_recorded {
+        card.linked_task_id
+            .as_deref()
+            .map(|tid| format!(" → 已回写任务 {tid}"))
+    } else {
+        None
+    }
+    .unwrap_or_else(|| "（未找到关联任务回执，仅更新本地卡片）".to_string());
+    let summary = match followup_kind.as_str() {
+        "accepted" => format!(
+            "已采纳草稿「{}」（编辑距离 {:.1}% ≤ 10%，记为 Accepted{}）",
+            card.title,
+            edit_distance.unwrap_or(0.0) * 100.0,
+            task_suffix
+        ),
+        "manual_edit" => format!(
+            "已改写并采纳草稿「{}」（编辑距离 {:.1}% > 10%，记为 ManualEdit{}）",
+            card.title,
+            edit_distance.unwrap_or(0.0) * 100.0,
+            task_suffix
+        ),
+        _ => format!(
+            "已忽略草稿「{}」（记为 Dismissed 反打扰信号{}）",
+            card.title, task_suffix
+        ),
+    };
+    let linked_task_id = card.linked_task_id.clone();
+    Ok(InboxResolveResponse {
+        item: InboxDraftView::from(card),
+        followup_recorded,
+        linked_task_id,
+        followup_kind,
+        edit_distance,
+        summary,
+    })
+}
+
+#[tauri::command]
+fn inbox_list(
+    status_filter: Option<String>,
+    expected_workspace: Option<String>,
+    state: tauri::State<'_, AppState>,
+) -> Result<Vec<InboxDraftView>, String> {
+    with_optional_workspace_snapshot(&state, expected_workspace.as_deref(), |workspace| {
+        list_workspace_inbox_drafts(workspace, status_filter.as_deref())
+    })
+}
+
+#[tauri::command]
+fn inbox_resolve(
+    draft_id: String,
+    action: String,
+    edited_body: Option<String>,
+    reason: Option<String>,
+    expected_workspace: Option<String>,
+    state: tauri::State<'_, AppState>,
+) -> Result<InboxResolveResponse, String> {
+    with_optional_workspace_snapshot(&state, expected_workspace.as_deref(), |workspace| {
+        let cfg = load_config(Overrides {
+            workspace: Some(workspace.to_path_buf()),
+            ..Default::default()
+        })
+        .map_err(|e| e.to_string())?;
+        resolve_workspace_inbox_draft(
+            workspace,
+            &cfg.feedback_memory,
+            &draft_id,
+            &action,
+            edited_body,
+            reason,
+        )
+    })
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GoalTriggerDispatchSummary {
+    pub event_digest: String,
+    pub admitted_threads: Vec<String>,
+    pub suppressed_count: usize,
+}
+
+#[tauri::command]
+fn dispatch_goal_trigger(
+    source: String,
+    summary: String,
+    event_digest: Option<String>,
+    thread_id: Option<String>,
+    state: tauri::State<'_, AppState>,
+) -> Result<GoalTriggerDispatchSummary, String> {
+    let clean_source = source.trim();
+    let clean_summary = summary.trim();
+    if clean_source.is_empty() || clean_summary.is_empty() {
+        return Err("触发器事件 source 与 summary 不能为空".to_string());
+    }
+    let now_ms = state.app_server.now_millis();
+    let digest = event_digest
+        .map(|d| d.trim().to_string())
+        .filter(|d| !d.is_empty())
+        .unwrap_or_else(|| wcx_app_server::compute_trigger_digest(clean_source, clean_summary));
+    let target_tid = match thread_id.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+        Some(raw) => Some(ThreadId::new(raw).map_err(|e| e.to_string())?),
+        None => None,
+    };
+    let event = wcx_protocol::TriggerEvent {
+        source: clean_source.to_string(),
+        event_digest: digest.clone(),
+        summary: clean_summary.to_string(),
+        day_utc: wcx_protocol::utc_day_string(now_ms),
+    };
+    let routed =
+        wcx_app_server::route_external_trigger(&state.app_server, &event, target_tid.as_ref())
+            .map_err(|e| e.to_string())?;
+    let mut admitted_threads = Vec::with_capacity(routed.admitted.len());
+    for wake in routed.admitted {
+        let tid_str = wake.thread_id.to_string();
+        state
+            .tx
+            .send(Command::TriggerGoal {
+                thread_id: tid_str.clone(),
+                goal: wake.goal,
+                event: wake.event,
+            })
+            .map_err(|_| "后台巡检守护队列不可用".to_string())?;
+        admitted_threads.push(tid_str);
+    }
+    Ok(GoalTriggerDispatchSummary {
+        event_digest: digest,
+        admitted_threads,
+        suppressed_count: routed.suppressed.len(),
+    })
+}
+
+#[tauri::command]
+fn configure_goal_wake(
+    app: AppHandle,
+    thread_id: String,
+    goal_id: String,
+    revision: u64,
+    wake_policy: wcx_protocol::GoalWakePolicy,
+    max_rounds_per_day: Option<u32>,
+    state: tauri::State<'_, AppState>,
+) -> Result<wcx_protocol::GoalView, String> {
+    let tid = ThreadId::new(thread_id.trim()).map_err(|e| e.to_string())?;
+    let gid = wcx_protocol::GoalId::new(goal_id.trim()).map_err(|e| e.to_string())?;
+    let outcome = state
+        .app_server
+        .dispatch(ClientRequest::GoalConfigureWake {
+            thread_id: tid,
+            goal: GoalRef { id: gid, revision },
+            wake_policy,
+            max_rounds_per_day,
+        })
+        .map_err(|e| e.to_string())?;
+    emit_protocol_outcome(&app, &outcome);
+    match outcome.response.payload {
+        ResponsePayload::Goal(Some(view)) => Ok(view),
+        _ => Err("更新长期目标唤醒策略返回了无效载荷".to_string()),
+    }
+}
+
+#[tauri::command]
+fn connectors_list(
+    expected_workspace: Option<String>,
+    state: tauri::State<'_, AppState>,
+) -> Result<Vec<wcx_core::ConnectorStatusView>, String> {
+    with_optional_workspace_snapshot(&state, expected_workspace.as_deref(), |workspace| {
+        wcx_core::list_workspace_connectors(workspace)
+    })
+}
+
+#[tauri::command]
+async fn connector_upsert(
+    spec: wcx_core::ConnectorSpec,
+    expected_workspace: Option<String>,
+    state: tauri::State<'_, AppState>,
+) -> Result<wcx_core::ConnectorStatusView, String> {
+    let now_ms = state.app_server.now_millis();
+    let workspace = with_optional_workspace_snapshot(&state, expected_workspace.as_deref(), |ws| {
+        Ok(ws.to_path_buf())
+    })?;
+    tokio::task::spawn_blocking(move || {
+        wcx_core::upsert_workspace_connector(
+            &workspace,
+            spec,
+            now_ms,
+            &bridge::ReqwestFeedTransport,
+        )
+    })
+    .await
+    .map_err(|error| format!("保存连接器任务失败：{error}"))?
+}
+
+#[tauri::command]
+fn connector_remove(
+    connector_id: String,
+    expected_workspace: Option<String>,
+    state: tauri::State<'_, AppState>,
+) -> Result<bool, String> {
+    with_optional_workspace_snapshot(&state, expected_workspace.as_deref(), |workspace| {
+        wcx_core::remove_workspace_connector(workspace, &connector_id)
+    })
+}
+
+#[tauri::command]
+async fn connectors_poll_now(
+    expected_workspace: Option<String>,
+    state: tauri::State<'_, AppState>,
+) -> Result<wcx_core::ConnectorPollReport, String> {
+    let now_ms = state.app_server.now_millis();
+    let workspace = with_optional_workspace_snapshot(&state, expected_workspace.as_deref(), |ws| {
+        Ok(ws.to_path_buf())
+    })?;
+    let report = tokio::task::spawn_blocking(move || {
+        wcx_core::poll_workspace_connectors(
+            &workspace,
+            now_ms,
+            &bridge::ReqwestFeedTransport,
+            true,
+        )
+    })
+    .await
+    .map_err(|error| format!("轮询连接器任务失败：{error}"))??;
+    if !report.emitted_events.is_empty() {
+        let _ = state.tx.send(Command::WakeDaemonTick);
+    }
+    Ok(report)
+}
+
 fn configured_workspace() -> Result<(Config, PathBuf), String> {
     let cfg = load_config(Overrides {
         workspace: std::env::current_dir().ok(),
@@ -5040,6 +5561,14 @@ pub fn run() {
             get_outcome_report,
             record_outcome_label,
             memory_review,
+            inbox_list,
+            inbox_resolve,
+            dispatch_goal_trigger,
+            configure_goal_wake,
+            connectors_list,
+            connector_upsert,
+            connector_remove,
+            connectors_poll_now,
             open_memory_file,
             get_workspace,
         ])
@@ -7601,5 +8130,439 @@ mod tests {
                 "legacy Tauri invoke remains: {legacy}"
             );
         }
+    }
+
+    #[test]
+    fn inbox_resolve_reconciles_accepted_manual_edit_and_dismissed_into_outcome_followups() {
+        assert!(validate_inbox_draft_id("../escape").is_err());
+        assert!(validate_inbox_draft_id("nested/path").is_err());
+        assert!(validate_inbox_draft_id("nested\\path").is_err());
+        assert_eq!(
+            validate_inbox_draft_id("draft-1798000001-a1b2c3d4").unwrap(),
+            "draft-1798000001-a1b2c3d4"
+        );
+
+        let workspace = std::env::temp_dir().join(format!(
+            "wcx-inbox-loop-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let inbox_dir = workspace.join(".wcx").join("inbox");
+        fs::create_dir_all(&inbox_dir).unwrap();
+        let db_path = wcx_core::workspace_events_db_path(&workspace, None);
+        fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+        let store = wcx_core::ContextStore::open(&db_path).unwrap();
+
+        let original = "您好王总，周四下午三点的架构评审会议我已确认参加，届时带上最新方案。";
+        let stage_case = |idx: u64, draft_id: &str, role: wcx_core::TaskRole| {
+            let card = serde_json::json!({
+                "draftId": draft_id,
+                "channel": "email",
+                "title": format!("会议回复草稿 #{idx}"),
+                "targetRef": "wang@example.com",
+                "body": original,
+                "draftHash": wcx_core::outcome::hash_text(original),
+                "charLen": original.chars().count(),
+                "createdAtMs": 1_798_000_000_000_u64 + idx,
+                "status": "pending_review",
+            });
+            fs::write(
+                inbox_dir.join(format!("{draft_id}.json")),
+                serde_json::to_string_pretty(&card).unwrap(),
+            )
+            .unwrap();
+
+            let outcome = wcx_core::TaskOutcome {
+                task_id: format!("sess-pa:turn-{idx}"),
+                parent_task_id: None,
+                session_id: "sess-pa".to_string(),
+                turn_id: idx,
+                role,
+                authority: if role == wcx_core::TaskRole::GoalRound {
+                    wcx_core::agent_state::AuthoritySource::GoalRound
+                } else {
+                    wcx_core::agent_state::AuthoritySource::DirectHuman
+                },
+                category: wcx_core::TaskCategory::CommsDraft,
+                query_hash: format!("qh-{idx}"),
+                model: "gpt-5.4".to_string(),
+                fast_model: None,
+                permission_mode: "default".to_string(),
+                route: None,
+                terminal_state: "Completed".to_string(),
+                stop_reason: "completed".to_string(),
+                verification: Some("skipped".to_string()),
+                iterations: 2,
+                tool_calls: 1,
+                tools_used: vec!["stage_draft".to_string()],
+                approvals_requested: 0,
+                approvals_denied: 0,
+                user_questions: 0,
+                recalled_note_ids: Vec::new(),
+                files_touched: Vec::new(),
+                file_hashes: std::collections::BTreeMap::new(),
+                receipts: vec![wcx_core::ActionReceipt::DraftStaged {
+                    draft_id: draft_id.to_string(),
+                    channel: "email".to_string(),
+                    target_ref: Some("wang@example.com".to_string()),
+                    draft_hash: wcx_core::outcome::hash_text(original),
+                    char_len: original.chars().count(),
+                }],
+                workspace_revision: None,
+                usage: wcx_core::outcome::Usage::default(),
+                duration_ms: 850,
+                timestamp_ms: 1_798_000_000_000_u64 + idx,
+                memory_rank_changed: None,
+            };
+            wcx_core::append_task_outcome(&store, &outcome).unwrap();
+        };
+
+        stage_case(1, "draft-1001", wcx_core::TaskRole::Primary);
+        stage_case(2, "draft-1002", wcx_core::TaskRole::Primary);
+        stage_case(3, "draft-1003", wcx_core::TaskRole::GoalRound);
+
+        let pending = list_workspace_inbox_drafts(&workspace, Some("pending")).unwrap();
+        assert_eq!(pending.len(), 3);
+        assert_eq!(pending[0].draft_id, "draft-1003");
+        assert_eq!(
+            pending[0].linked_task_id.as_deref(),
+            Some("sess-pa:turn-3")
+        );
+
+        let minor_body = "您好王总，周四下午三点的架构评审会议我已确认参加，届时带上最新方案！";
+        let res_accept = resolve_workspace_inbox_draft(
+            &workspace,
+            "shadow",
+            "draft-1001",
+            "accept",
+            Some(minor_body.to_string()),
+            None,
+        )
+        .unwrap();
+        assert!(res_accept.followup_recorded);
+        assert_eq!(res_accept.followup_kind, "accepted");
+        assert_eq!(res_accept.item.status, "accepted");
+
+        let rewritten_body = "王总好，周四下午我有冲突，建议改到周五上午十点线上对齐方案细节。";
+        let res_edit = resolve_workspace_inbox_draft(
+            &workspace,
+            "shadow",
+            "draft-1002",
+            "accept",
+            Some(rewritten_body.to_string()),
+            None,
+        )
+        .unwrap();
+        assert!(res_edit.followup_recorded);
+        assert_eq!(res_edit.followup_kind, "manual_edit");
+        assert_eq!(res_edit.item.status, "edited_accepted");
+
+        let res_dismiss = resolve_workspace_inbox_draft(
+            &workspace,
+            "shadow",
+            "draft-1003",
+            "dismiss",
+            None,
+            Some("no_action_needed".to_string()),
+        )
+        .unwrap();
+        assert!(res_dismiss.followup_recorded);
+        assert_eq!(res_dismiss.followup_kind, "dismissed");
+        assert_eq!(res_dismiss.item.status, "dismissed");
+
+        assert!(
+            list_workspace_inbox_drafts(&workspace, Some("pending"))
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            list_workspace_inbox_drafts(&workspace, Some("resolved"))
+                .unwrap()
+                .len(),
+            3
+        );
+
+        let (outcomes, followups) = wcx_core::load_outcomes_and_followups(&store, None).unwrap();
+        assert_eq!(followups.len(), 3);
+        let report = wcx_core::build_outcome_report(
+            &outcomes,
+            &followups,
+            "30d",
+            &["category".to_string()],
+        );
+        assert_eq!(report.overall.sample_size, 3);
+        assert_eq!(report.shadow.proactive_observed, 3);
+        assert_eq!(report.shadow.proactive_accepted, 1);
+        assert_eq!(report.shadow.proactive_dismissed, 1);
+
+        let _ = fs::remove_dir_all(workspace);
+    }
+
+    #[test]
+    fn inbox_panel_wires_topbar_badge_live_edit_distance_and_outcome_followup() {
+        let topbar = include_str!("../../src/components/TopBar.svelte");
+        let panel = include_str!("../../src/components/InboxPanel.svelte");
+        let controller = include_str!("../../src/lib/inbox-controller.svelte.ts");
+        let workspace_panels = include_str!("../../src/components/WorkspacePanels.svelte");
+        let panel_controller = include_str!("../../src/lib/panel-controller.svelte.ts");
+        let app = include_str!("../../src/App.svelte");
+        let css = include_str!("../../src/app.css");
+
+        assert!(topbar.contains("tbtn inbox"));
+        assert!(topbar.contains("tbtn-badge"));
+        assert!(controller.contains("invoke<InboxDraftItem[]>(\"inbox_list\""));
+        assert!(controller.contains("invoke<InboxResolveResponse>(\"inbox_resolve\""));
+        assert!(controller.contains("computeNormalizedEditDistance"));
+        assert!(panel.contains("inbox-oracle-meter"));
+        assert!(panel.contains("对比原稿"));
+        assert!(panel.contains("忽略 (Dismiss)"));
+        assert!(workspace_panels.contains("rightPanel === \"inbox\""));
+        assert!(panel_controller.contains("openInbox = async"));
+        assert!(app.contains("new InboxController("));
+        assert!(app.contains("inboxPendingCount={inboxController.pendingCount}"));
+        assert!(css.contains(".tbtn.inbox"));
+        assert!(css.contains(".inbox-workbench"));
+    }
+
+    #[test]
+    fn background_wake_daemon_wires_schedule_tick_and_unattended_triggered_round() {
+        let bridge = include_str!("bridge.rs");
+        let goal_turn = include_str!("bridge/goal_turn.rs");
+        let protocol_ts = include_str!("../../src/lib/protocol-version.ts");
+        let goal_ctrl = include_str!("../../src/lib/goal-controller.svelte.ts");
+
+        assert!(bridge.contains("Command::WakeDaemonTick"));
+        assert!(bridge.contains("Command::TriggerGoal"));
+        assert!(bridge.contains("wcx_app_server::plan_due_background_wakes("));
+        assert!(bridge.contains("goal_turn::run_triggered("));
+        assert!(bridge.contains("maybe_spawn_connector_poll("));
+        assert!(bridge.contains("wcx_core::poll_workspace_connectors("));
+        assert!(goal_turn.contains("struct UnattendedApprover"));
+        assert!(goal_turn.contains("struct UnattendedQuestioner"));
+        assert!(goal_turn.contains("reserve_triggered("));
+        assert!(goal_turn.contains("run_triggered_goal_round("));
+        assert!(goal_turn.contains("abort_reserved_on_shutdown("));
+        assert!(protocol_ts.contains("\"goalConfigureWake\""));
+        assert!(goal_ctrl.contains("后台巡检目标已布防"));
+    }
+
+    #[test]
+    fn event_connectors_drive_event_watch_goals_through_trigger_gate_and_reserve_triggered() {
+        let root = std::env::temp_dir().join(format!(
+            "wcx-phase3-e2e-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let ws = root.join("workspace");
+        let incoming_docs = ws.join("contracts");
+        let mail_new = ws.join("maildir").join("new");
+        let cal_ics = ws.join("team.ics");
+        fs::create_dir_all(&incoming_docs).unwrap();
+        fs::create_dir_all(&mail_new).unwrap();
+        fs::write(
+            &cal_ics,
+            "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:sync-1\r\nSUMMARY:Design Review\r\nDTSTART:20261224T090000Z\r\nDTEND:20261224T093000Z\r\nSTATUS:CONFIRMED\r\nSEQUENCE:0\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
+        )
+        .unwrap();
+
+        let store = Arc::new(JsonThreadStore::open(root.join("threads")).unwrap());
+        let server = AppServer::new(store, || 1_798_090_000_000_i64);
+
+        let setup_watch_goal = |tid_str: &str, source: &str, filter: Option<&str>| {
+            let tid = ThreadId::new(tid_str).unwrap();
+            server
+                .dispatch(ClientRequest::ThreadCreate {
+                    thread_id: Some(tid.clone()),
+                    workspace: ws.to_string_lossy().to_string(),
+                    title: tid_str.into(),
+                    harness_profile: "full".into(),
+                })
+                .unwrap();
+            let created = match server
+                .dispatch(ClientRequest::GoalCreate {
+                    thread_id: tid.clone(),
+                    objective: format!("Patrol {source} updates and stage draft"),
+                    max_goal_rounds: 6,
+                })
+                .unwrap()
+                .response
+                .payload
+            {
+                ResponsePayload::Goal(Some(g)) => g,
+                _ => panic!("expected created goal"),
+            };
+            let configured = match server
+                .dispatch(ClientRequest::GoalConfigureWake {
+                    thread_id: tid.clone(),
+                    goal: GoalRef {
+                        id: created.goal.id,
+                        revision: created.goal.revision,
+                    },
+                    wake_policy: wcx_protocol::GoalWakePolicy::EventWatch {
+                        source: source.into(),
+                        filter: filter.map(str::to_string),
+                    },
+                    max_rounds_per_day: Some(4),
+                })
+                .unwrap()
+                .response
+                .payload
+            {
+                ResponsePayload::Goal(Some(g)) => g,
+                _ => panic!("expected configured goal"),
+            };
+            server
+                .dispatch(ClientRequest::GoalResume {
+                    thread_id: tid.clone(),
+                    goal: GoalRef {
+                        id: configured.goal.id,
+                        revision: configured.goal.revision,
+                    },
+                })
+                .unwrap();
+            tid
+        };
+
+        let file_tid = setup_watch_goal("watch-files", "file_watch", Some("nda.pdf"));
+        let mail_tid = setup_watch_goal("watch-mail", "email", Some("quote"));
+        let cal_tid = setup_watch_goal("watch-cal", "calendar", Some("Design Review"));
+
+        wcx_core::upsert_workspace_connector(
+            &ws,
+            wcx_core::ConnectorSpec::FileWatch {
+                id: "docs".into(),
+                enabled: true,
+                source: "file_watch".into(),
+                path: "contracts".into(),
+                include_filter: Some(".pdf".into()),
+                max_depth: 2,
+                poll_interval_secs: 10,
+            },
+            1_000,
+            &wcx_core::LocalOnlyFeedTransport,
+        )
+        .unwrap();
+        wcx_core::upsert_workspace_connector(
+            &ws,
+            wcx_core::ConnectorSpec::MailPoll {
+                id: "mail".into(),
+                enabled: true,
+                source: "email".into(),
+                mailbox_path: Some("maildir".into()),
+                endpoint_url: None,
+                auth_env: None,
+                poll_interval_secs: 15,
+            },
+            1_000,
+            &wcx_core::LocalOnlyFeedTransport,
+        )
+        .unwrap();
+        wcx_core::upsert_workspace_connector(
+            &ws,
+            wcx_core::ConnectorSpec::CalendarPoll {
+                id: "cal".into(),
+                enabled: true,
+                source: "calendar".into(),
+                ics_path: Some("team.ics".into()),
+                ics_url: None,
+                auth_env: None,
+                poll_interval_secs: 15,
+            },
+            1_000,
+            &wcx_core::LocalOnlyFeedTransport,
+        )
+        .unwrap();
+
+        // Trigger 3 real external changes across files, email, and calendar
+        fs::write(incoming_docs.join("vendor_nda.pdf"), b"%PDF-1.7").unwrap();
+        fs::write(
+            mail_new.join("101.eml"),
+            "Message-ID: <m101@local>\r\nFrom: buyer@partner.local\r\nSubject: Request for Q1 Quote\r\n\r\nPlease share pricing.",
+        )
+        .unwrap();
+        fs::write(
+            &cal_ics,
+            "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:sync-1\r\nSUMMARY:Design Review\r\nDTSTART:20261224T110000Z\r\nDTEND:20261224T113000Z\r\nSTATUS:CONFIRMED\r\nSEQUENCE:1\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
+        )
+        .unwrap();
+
+        let poll_report = wcx_core::poll_workspace_connectors(
+            &ws,
+            60_000,
+            &wcx_core::LocalOnlyFeedTransport,
+            true,
+        )
+        .unwrap();
+        assert_eq!(poll_report.emitted_events.len(), 3);
+
+        // Drain the 3 FIFO .wcx/triggers/*.json events through plan_due_background_wakes -> reserve_triggered
+        let mut reserved_threads = Vec::new();
+        for step in 0..3 {
+            let wakes =
+                wcx_app_server::plan_due_background_wakes(&server, 60_000 + step, |_| false)
+                    .unwrap();
+            assert_eq!(wakes.len(), 1, "step {step} expected 1 matched watcher");
+            let wake = &wakes[0];
+            let turn_id = TurnId::new(format!("e2e-turn-{step}")).unwrap();
+            let outcome = wcx_app_server::GoalRoundDriver::new(&server)
+                .reserve_triggered(&wake.thread_id, turn_id.clone(), &wake.event, || Ok(()))
+                .unwrap();
+            assert!(matches!(
+                outcome,
+                wcx_app_server::TriggeredGoalDriveOutcome::Drive(
+                    wcx_app_server::GoalRoundDriveOutcome::Reserved { .. }
+                )
+            ));
+            server
+                .dispatch(ClientRequest::TurnComplete {
+                    thread_id: wake.thread_id.clone(),
+                    turn_id,
+                    status: TurnStatus::Completed,
+                    error: None,
+                    usage: Default::default(),
+                })
+                .unwrap();
+            reserved_threads.push(wake.thread_id.clone());
+        }
+        assert!(reserved_threads.contains(&file_tid));
+        assert!(reserved_threads.contains(&mail_tid));
+        assert!(reserved_threads.contains(&cal_tid));
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn patrol_and_connectors_panel_wires_visual_wake_policy_and_connector_crud() {
+        let topbar = include_str!("../../src/components/TopBar.svelte");
+        let composer = include_str!("../../src/components/Composer.svelte");
+        let patrol = include_str!("../../src/components/PatrolPanel.svelte");
+        let conn_ctrl = include_str!("../../src/lib/connector-controller.svelte.ts");
+        let goal_ctrl = include_str!("../../src/lib/goal-controller.svelte.ts");
+        let workspace_panels = include_str!("../../src/components/WorkspacePanels.svelte");
+        let app = include_str!("../../src/App.svelte");
+        let css = include_str!("../../src/app.css");
+
+        assert!(topbar.contains("tbtn connectors"));
+        assert!(composer.contains("配置唤醒策略与连接器…"));
+        assert!(conn_ctrl.contains("invoke<ConnectorStatusView[]>(\"connectors_list\""));
+        assert!(conn_ctrl.contains("invoke<ConnectorStatusView>(\"connector_upsert\""));
+        assert!(conn_ctrl.contains("invoke<boolean>(\"connector_remove\""));
+        assert!(conn_ctrl.contains("invoke<ConnectorPollReport>(\"connectors_poll_now\""));
+        assert!(conn_ctrl.contains("invoke<GoalTriggerDispatchSummary>(\"dispatch_goal_trigger\""));
+        assert!(goal_ctrl.contains("method: \"goalConfigureWake\""));
+        assert!(goal_ctrl.contains("savePatrolGoal = async"));
+        assert!(patrol.contains("当前会话唤醒策略（GoalWakePolicy）"));
+        assert!(patrol.contains("外部事件连接器（.wcx/connectors.json）"));
+        assert!(patrol.contains("模拟外部事件自测"));
+        assert!(workspace_panels.contains("rightPanel === \"connectors\""));
+        assert!(app.contains("new ConnectorController("));
+        assert!(css.contains(".tbtn.connectors"));
+        assert!(css.contains(".patrol-card"));
     }
 }

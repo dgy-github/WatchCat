@@ -106,6 +106,8 @@ impl HarnessPlugin for CoreToolsPlugin {
         host.tool(Box::new(UpdatePlanTool));
         host.tool(Box::new(ShellTool));
         host.tool(Box::new(ToolSearchTool));
+        host.tool(Box::new(crate::goal_tools::StageDraftTool));
+        host.tool(Box::new(crate::event_connectors::ManageConnectorsTool));
         Ok(())
     }
 }

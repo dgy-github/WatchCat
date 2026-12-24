@@ -36,6 +36,11 @@ fn goal(id: &str, revision: u64, objective: &str) -> GoalSnapshot {
         blocked_reason: None,
         max_goal_rounds: 8,
         rounds_started: 0,
+        wake_policy: Default::default(),
+        max_rounds_per_day: None,
+        rounds_started_today: 0,
+        quota_day_utc: None,
+        last_event_digest: None,
         created_at: 10,
         updated_at: 10 + revision as i64,
     }
@@ -202,6 +207,7 @@ fn goal_turn(id: &str, snapshot: &GoalSnapshot, round: u32) -> Turn {
             goal_id: snapshot.id.clone(),
             revision: snapshot.revision,
             round,
+            event_digest: None,
         }],
         ..turn(id)
     }

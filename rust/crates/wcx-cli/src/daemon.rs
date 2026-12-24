@@ -1,0 +1,977 @@
+//! Headless Personal Agent background patrol daemon (`wcx daemon`).
+//!
+//! Reuses `wcx_core::poll_workspace_connectors`, `wcx_app_server::plan_due_background_wakes`,
+//! `GoalRoundDriver::reserve_triggered`, and `AgentLoop::run_triggered_goal_round` so
+//! `Schedule` and `EventWatch` goals continue staging `.wcx/inbox` drafts even when
+//! the Tauri desktop GUI is closed.
+
+use std::cell::RefCell;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use async_trait::async_trait;
+use serde::Serialize;
+use serde_json::{json, Value};
+use wcx_app_server::{
+    plan_due_background_wakes, AppServer, GoalRoundDriveOutcome, GoalRoundDriver,
+    TriggeredGoalDriveOutcome,
+};
+use wcx_config::{load_config, Config, Overrides};
+use wcx_core::{
+    discover_codex_hooks, discover_skills, load_workspace_instructions, new_session_id,
+    poll_workspace_connectors, AgentLoop, ApprovalDecision, ApprovalHandler, ApprovalRequest,
+    ConfiguredHarnessRuntime, ContextServiceDescriptor, FeedTransport, Genome, GoalToolService,
+    MemoryStore, Provider, RuntimeContextSources, RuntimeHostBindings, Session, SessionGrants,
+    UserQuestionHandler, UserQuestionRequest,
+};
+use wcx_protocol::{
+    ClientRequest, GoalActivation, GoalBlockReason, GoalPhase, GoalRef, GoalView, GoalWakePolicy,
+    ItemId, ResponsePayload, ThreadId, ThreadItem, TurnId, TurnStatus,
+    TurnUsage as ProtocolTurnUsage,
+};
+use wcx_thread_store::{default_thread_store_path, JsonThreadStore};
+
+use crate::args::Args;
+use crate::cli_app::attach_mcp;
+use crate::runtime_support::runtime_profile_for_args;
+use crate::{PLAN_MODE_NOTE, SYSTEM_PROMPT};
+
+pub(crate) const DEFAULT_DAEMON_INTERVAL_SECS: u64 = 15;
+
+pub(crate) type ProviderFactoryOverride<'a> = &'a dyn Fn(&Config) -> Box<dyn Provider>;
+
+/// Blocking `reqwest` feed reader for remote `MailPoll` / `CalendarPoll` connectors.
+pub(crate) struct CliReqwestFeedTransport;
+
+impl FeedTransport for CliReqwestFeedTransport {
+    fn fetch_text(&self, url: &str, auth_env: Option<&str>) -> Result<String, String> {
+        let token = match auth_env.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(var_name) => Some(
+                std::env::var(var_name)
+                    .map_err(|_| format!("environment variable {var_name} is not set"))?,
+            ),
+            None => None,
+        };
+        let url = url.to_string();
+        std::thread::spawn(move || -> Result<String, String> {
+            let client = reqwest::blocking::Client::builder()
+                .timeout(Duration::from_secs(10))
+                .user_agent("WatchCat-PA-Daemon/0.1")
+                .build()
+                .map_err(|e| format!("failed to initialize HTTP feed client: {e}"))?;
+            let mut req = client.get(&url);
+            if let Some(secret) = token.filter(|t| !t.trim().is_empty()) {
+                req = req.bearer_auth(secret.trim());
+            }
+            let resp = req
+                .send()
+                .map_err(|e| format!("failed to fetch connector feed: {e}"))?;
+            if !resp.status().is_success() {
+                return Err(format!("connector feed returned HTTP {}", resp.status()));
+            }
+            resp.text()
+                .map_err(|e| format!("failed to read connector feed response: {e}"))
+        })
+        .join()
+        .map_err(|_| "HTTP connector thread panicked".to_string())?
+    }
+}
+
+struct UnattendedCliApprover;
+struct UnattendedCliQuestioner;
+
+#[async_trait(?Send)]
+impl ApprovalHandler for UnattendedCliApprover {
+    async fn request(&self, _req: ApprovalRequest) -> ApprovalDecision {
+        ApprovalDecision::Deny
+    }
+}
+
+#[async_trait(?Send)]
+impl UserQuestionHandler for UnattendedCliQuestioner {
+    async fn request(&self, _request: UserQuestionRequest) -> Option<String> {
+        None
+    }
+}
+
+struct DaemonGoalToolService {
+    app_server: Arc<AppServer<JsonThreadStore>>,
+    thread_id: ThreadId,
+}
+
+impl DaemonGoalToolService {
+    fn dispatch(&self, request: ClientRequest) -> Result<GoalView, String> {
+        let outcome = self
+            .app_server
+            .dispatch(request)
+            .map_err(|error| error.to_string())?;
+        match outcome.response.payload {
+            ResponsePayload::Goal(Some(goal)) => Ok(goal),
+            ResponsePayload::Goal(None) => Err("current goal was not found".into()),
+            _ => Err("App Server returned an unexpected goal response".into()),
+        }
+    }
+}
+
+impl GoalToolService for DaemonGoalToolService {
+    fn get(&self) -> Result<Option<GoalView>, String> {
+        let outcome = self
+            .app_server
+            .dispatch(ClientRequest::GoalRead {
+                thread_id: self.thread_id.clone(),
+            })
+            .map_err(|error| error.to_string())?;
+        match outcome.response.payload {
+            ResponsePayload::Goal(goal) => Ok(goal),
+            _ => Err("App Server returned an unexpected goal response".into()),
+        }
+    }
+
+    fn create(&self, objective: String, max_goal_rounds: u32) -> Result<GoalView, String> {
+        self.dispatch(ClientRequest::GoalCreate {
+            thread_id: self.thread_id.clone(),
+            objective,
+            max_goal_rounds,
+        })
+    }
+
+    fn edit(
+        &self,
+        goal: GoalRef,
+        objective: String,
+        max_goal_rounds: u32,
+    ) -> Result<GoalView, String> {
+        self.dispatch(ClientRequest::GoalEdit {
+            thread_id: self.thread_id.clone(),
+            goal,
+            objective,
+            max_goal_rounds,
+        })
+    }
+
+    fn configure_wake(
+        &self,
+        goal: GoalRef,
+        wake_policy: GoalWakePolicy,
+        max_rounds_per_day: Option<u32>,
+    ) -> Result<GoalView, String> {
+        self.dispatch(ClientRequest::GoalConfigureWake {
+            thread_id: self.thread_id.clone(),
+            goal,
+            wake_policy,
+            max_rounds_per_day,
+        })
+    }
+
+    fn pause(&self, goal: GoalRef) -> Result<GoalView, String> {
+        self.dispatch(ClientRequest::GoalPause {
+            thread_id: self.thread_id.clone(),
+            goal,
+        })
+    }
+
+    fn resume(&self, goal: GoalRef) -> Result<GoalView, String> {
+        self.dispatch(ClientRequest::GoalResume {
+            thread_id: self.thread_id.clone(),
+            goal,
+        })
+    }
+
+    fn complete(&self, goal: GoalRef) -> Result<GoalView, String> {
+        self.dispatch(ClientRequest::GoalComplete {
+            thread_id: self.thread_id.clone(),
+            goal,
+        })
+    }
+
+    fn block(&self, goal: GoalRef, reason: GoalBlockReason) -> Result<GoalView, String> {
+        self.dispatch(ClientRequest::GoalBlock {
+            thread_id: self.thread_id.clone(),
+            goal,
+            reason,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct DaemonWakeOutcome {
+    pub thread_id: String,
+    pub workspace: String,
+    pub goal_id: String,
+    pub round: u32,
+    pub trigger_source: String,
+    pub event_digest: String,
+    pub stop_reason: String,
+    pub staged_drafts: usize,
+    pub final_text: String,
+    pub prompt_tokens: i64,
+    pub completion_tokens: i64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct DaemonCycleReport {
+    pub now_ms: i64,
+    pub eligible_goals: usize,
+    pub newly_armed_goals: usize,
+    pub polled_workspaces: usize,
+    pub polled_connectors: usize,
+    pub emitted_connector_events: usize,
+    pub connector_errors: Vec<String>,
+    pub planned_wakes: usize,
+    pub executed_wakes: Vec<DaemonWakeOutcome>,
+    pub suppressed_wakes: usize,
+    pub failed_wakes: usize,
+}
+
+pub(crate) async fn run_daemon(args: &Args, base_cfg: &Config) -> i32 {
+    let store_path = default_thread_store_path();
+    let store = match JsonThreadStore::open(&store_path) {
+        Ok(store) => Arc::new(store),
+        Err(error) => {
+            eprintln!(
+                "wcx: failed to open thread store {}: {error}",
+                store_path.display()
+            );
+            return 1;
+        }
+    };
+    let app_server = Arc::new(AppServer::new(store, daemon_now_millis));
+    let workspace_filter = if args.all_workspaces {
+        None
+    } else {
+        args.workspace.clone()
+    };
+    let fallback_workspace = (!base_cfg.workspace.as_os_str().is_empty())
+        .then(|| base_cfg.workspace.clone())
+        .or_else(|| std::env::current_dir().ok());
+    let extra_workspace = match &workspace_filter {
+        Some(ws) => Some(ws.clone()),
+        None => fallback_workspace,
+    };
+
+    if args.daemon_once {
+        match run_daemon_cycle(
+            &app_server,
+            args,
+            workspace_filter.as_deref(),
+            extra_workspace.as_deref(),
+            &CliReqwestFeedTransport,
+            daemon_now_millis(),
+            None,
+        )
+        .await
+        {
+            Ok(report) => {
+                if args.json {
+                    match serde_json::to_string_pretty(&report) {
+                        Ok(text) => println!("{text}"),
+                        Err(error) => {
+                            eprintln!("wcx: failed to serialize daemon report: {error}");
+                            return 1;
+                        }
+                    }
+                } else {
+                    println!("{}", format_daemon_cycle_report(&report));
+                }
+                i32::from(report.failed_wakes > 0)
+            }
+            Err(error) => {
+                eprintln!("wcx: daemon cycle failed: {error}");
+                1
+            }
+        }
+    } else {
+        let interval_secs = args
+            .daemon_interval_secs
+            .unwrap_or(DEFAULT_DAEMON_INTERVAL_SECS)
+            .max(1);
+        let scope_desc = match &workspace_filter {
+            Some(ws) => ws.display().to_string(),
+            None => "all active workspaces".to_string(),
+        };
+        eprintln!(
+            "[wcx-daemon] started (interval={interval_secs}s, scope={scope_desc}) — Ctrl+C to stop."
+        );
+        let mut ticker = tokio::time::interval(Duration::from_secs(interval_secs));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut first_tick = true;
+        loop {
+            ticker.tick().await;
+            let now_ms = daemon_now_millis();
+            match run_daemon_cycle(
+                &app_server,
+                args,
+                workspace_filter.as_deref(),
+                extra_workspace.as_deref(),
+                &CliReqwestFeedTransport,
+                now_ms,
+                None,
+            )
+            .await
+            {
+                Ok(report) => {
+                    let has_activity = first_tick
+                        || report.newly_armed_goals > 0
+                        || report.emitted_connector_events > 0
+                        || !report.connector_errors.is_empty()
+                        || report.planned_wakes > 0
+                        || report.failed_wakes > 0;
+                    if has_activity {
+                        eprintln!("{}", format_daemon_cycle_report(&report));
+                    }
+                    first_tick = false;
+                }
+                Err(error) => {
+                    eprintln!("[wcx-daemon] cycle error: {error}");
+                }
+            }
+        }
+    }
+}
+
+/// Execute one complete headless patrol cycle:
+/// 1. Discover durable `Active` `Schedule` / `EventWatch` goals from `JsonThreadStore`
+///    and restore process-local `GoalActivation::Armed` authority via `GoalResume`.
+/// 2. Poll due `.wcx/connectors.json` connectors across active workspaces, enqueueing
+///    delta `.wcx/triggers/*.json` events.
+/// 3. Plan due scheduled and event-triggered wakes via `plan_due_background_wakes`.
+/// 4. Reserve and execute at most one unattended `run_triggered_goal_round` per wake.
+pub(crate) async fn run_daemon_cycle(
+    app_server: &Arc<AppServer<JsonThreadStore>>,
+    args: &Args,
+    workspace_filter: Option<&Path>,
+    extra_connector_workspace: Option<&Path>,
+    transport: &dyn FeedTransport,
+    now_ms: i64,
+    provider_override: Option<ProviderFactoryOverride<'_>>,
+) -> Result<DaemonCycleReport, String> {
+    let mut report = DaemonCycleReport {
+        now_ms,
+        ..Default::default()
+    };
+
+    let workspaces = sync_and_arm_background_goals(
+        app_server,
+        workspace_filter,
+        extra_connector_workspace,
+        &mut report,
+    )?;
+
+    for ws in &workspaces {
+        if !ws.join(".wcx").join("connectors.json").is_file() {
+            continue;
+        }
+        report.polled_workspaces += 1;
+        match poll_workspace_connectors(ws, now_ms, transport, args.daemon_once) {
+            Ok(poll_report) => {
+                report.polled_connectors += poll_report.polled_connectors;
+                report.emitted_connector_events += poll_report.emitted_events.len();
+                for err in poll_report.errors {
+                    report
+                        .connector_errors
+                        .push(format!("{} -> {err}", ws.display()));
+                }
+            }
+            Err(error) => {
+                report
+                    .connector_errors
+                    .push(format!("{} -> {error}", ws.display()));
+            }
+        }
+    }
+
+    let excluded_threads: HashSet<ThreadId> = if let Some(filter) = workspace_filter {
+        app_server
+            .armed_goals()
+            .map_err(|error| error.to_string())?
+            .into_iter()
+            .filter_map(|(tid, ws, _)| {
+                if workspace_matches(Path::new(&ws), filter) {
+                    None
+                } else {
+                    Some(tid)
+                }
+            })
+            .collect()
+    } else {
+        HashSet::new()
+    };
+
+    let mut planned = plan_due_background_wakes(app_server.as_ref(), now_ms, |tid| {
+        excluded_threads.contains(tid)
+    })
+    .map_err(|error| error.to_string())?;
+    if let Some(filter) = workspace_filter {
+        planned.retain(|wake| workspace_matches(Path::new(&wake.workspace), filter));
+    }
+    report.planned_wakes = planned.len();
+
+    for wake in planned {
+        execute_planned_wake(app_server, args, wake, &mut report, provider_override).await;
+    }
+
+    Ok(report)
+}
+
+fn sync_and_arm_background_goals(
+    app_server: &Arc<AppServer<JsonThreadStore>>,
+    workspace_filter: Option<&Path>,
+    extra_connector_workspace: Option<&Path>,
+    report: &mut DaemonCycleReport,
+) -> Result<Vec<PathBuf>, String> {
+    let threads = match app_server
+        .dispatch(ClientRequest::ThreadList {
+            include_archived: false,
+        })
+        .map_err(|error| error.to_string())?
+        .response
+        .payload
+    {
+        ResponsePayload::Threads(threads) => threads,
+        _ => return Err("ThreadList returned an unexpected response".into()),
+    };
+
+    let mut seen_workspaces = HashSet::new();
+    let mut ordered_workspaces = Vec::new();
+    let mut push_ws = |path: PathBuf| {
+        if path.as_os_str().is_empty() {
+            return;
+        }
+        let key = normalize_workspace_key(&path);
+        if seen_workspaces.insert(key) {
+            ordered_workspaces.push(path);
+        }
+    };
+
+    if let Some(extra) = extra_connector_workspace {
+        let include_extra = match workspace_filter {
+            Some(filter) => workspace_matches(extra, filter),
+            None => true,
+        };
+        if include_extra {
+            push_ws(extra.to_path_buf());
+        }
+    }
+
+    for metadata in threads {
+        let ws_trimmed = metadata.workspace.trim();
+        let ws_path = PathBuf::from(ws_trimmed);
+        if let Some(filter) = workspace_filter {
+            if ws_trimmed.is_empty() || !workspace_matches(&ws_path, filter) {
+                continue;
+            }
+        }
+        let goal_view = match app_server
+            .dispatch(ClientRequest::GoalRead {
+                thread_id: metadata.id.clone(),
+            })
+            .map_err(|error| error.to_string())?
+            .response
+            .payload
+        {
+            ResponsePayload::Goal(view) => view,
+            _ => continue,
+        };
+        let Some(view) = goal_view else {
+            continue;
+        };
+        let is_background_policy = matches!(
+            view.goal.wake_policy,
+            GoalWakePolicy::Schedule { .. } | GoalWakePolicy::EventWatch { .. }
+        );
+        if !is_background_policy {
+            continue;
+        }
+        if !ws_trimmed.is_empty() {
+            push_ws(ws_path);
+        }
+        if view.goal.phase != GoalPhase::Active
+            || view.goal.rounds_started >= view.goal.max_goal_rounds
+        {
+            continue;
+        }
+        report.eligible_goals += 1;
+        if view.activation == GoalActivation::Disarmed {
+            let goal_ref = GoalRef {
+                id: view.goal.id,
+                revision: view.goal.revision,
+            };
+            if app_server
+                .dispatch(ClientRequest::GoalResume {
+                    thread_id: metadata.id,
+                    goal: goal_ref,
+                })
+                .is_ok()
+            {
+                report.newly_armed_goals += 1;
+            }
+        }
+    }
+
+    Ok(ordered_workspaces)
+}
+
+async fn execute_planned_wake(
+    app_server: &Arc<AppServer<JsonThreadStore>>,
+    args: &Args,
+    wake: wcx_app_server::PlannedGoalWake,
+    report: &mut DaemonCycleReport,
+    provider_override: Option<ProviderFactoryOverride<'_>>,
+) {
+    let turn_id = match TurnId::new(format!("daemon-wake-{}", new_session_id())) {
+        Ok(id) => id,
+        Err(_) => {
+            report.failed_wakes += 1;
+            return;
+        }
+    };
+    let reserved = GoalRoundDriver::new(app_server.as_ref()).reserve_triggered(
+        &wake.thread_id,
+        turn_id.clone(),
+        &wake.event,
+        || durable_checkpoint(app_server.as_ref(), &wake.thread_id),
+    );
+    let (goal, prompt) = match reserved {
+        Ok(TriggeredGoalDriveOutcome::Drive(GoalRoundDriveOutcome::Reserved {
+            goal,
+            prompt,
+            ..
+        })) => (goal, prompt),
+        Ok(TriggeredGoalDriveOutcome::Suppressed(_)) => {
+            report.suppressed_wakes += 1;
+            return;
+        }
+        Ok(TriggeredGoalDriveOutcome::Drive(
+            GoalRoundDriveOutcome::Idle
+            | GoalRoundDriveOutcome::CompetingTurn
+            | GoalRoundDriveOutcome::Blocked(_),
+        )) => {
+            return;
+        }
+        Err(error) => {
+            eprintln!(
+                "[wcx-daemon] failed to reserve wake for thread {}: {error}",
+                wake.thread_id
+            );
+            report.failed_wakes += 1;
+            return;
+        }
+    };
+
+    let workspace = PathBuf::from(&wake.workspace);
+    let harness_profile = read_thread_harness_profile(app_server.as_ref(), &wake.thread_id);
+    let seed_messages = read_goal_seed_messages(app_server.as_ref(), &wake.thread_id, &turn_id);
+
+    let (mut agent, cfg) = match build_daemon_agent(
+        args,
+        &workspace,
+        &wake.thread_id,
+        &harness_profile,
+        seed_messages,
+        app_server.clone(),
+        provider_override,
+    )
+    .await
+    {
+        Ok(built) => built,
+        Err(error) => {
+            eprintln!(
+                "[wcx-daemon] failed to initialize agent for thread {}: {error}",
+                wake.thread_id
+            );
+            fail_reserved_wake(app_server.as_ref(), &wake.thread_id, turn_id, &goal, "worker-build-failed");
+            report.failed_wakes += 1;
+            return;
+        }
+    };
+
+    let round = goal.goal.rounds_started;
+    let result = agent
+        .run_triggered_goal_round(
+            json!(prompt),
+            None,
+            goal.goal.id.clone(),
+            goal.goal.revision,
+            round,
+            wake.event.event_digest.clone(),
+        )
+        .await;
+
+    let staged_drafts = agent.tools.ctx.staged_receipts.borrow().len();
+    let round_estimated_cost = agent.estimated_cost(&result);
+    let prompt_tokens = result.usage.get("prompt_tokens").copied().unwrap_or(0);
+    let completion_tokens = result.usage.get("completion_tokens").copied().unwrap_or(0);
+
+    if result.stop_reason != "completed" {
+        fail_reserved_wake(app_server.as_ref(), &wake.thread_id, turn_id, &goal, "round-failed");
+        report.failed_wakes += 1;
+        report.executed_wakes.push(DaemonWakeOutcome {
+            thread_id: wake.thread_id.to_string(),
+            workspace: wake.workspace,
+            goal_id: goal.goal.id.to_string(),
+            round,
+            trigger_source: wake.event.source,
+            event_digest: wake.event.event_digest,
+            stop_reason: result.stop_reason,
+            staged_drafts,
+            final_text: result.final_text,
+            prompt_tokens,
+            completion_tokens,
+        });
+        return;
+    }
+
+    if let Ok(item_id) = ItemId::new(format!("assistant-{}", new_session_id())) {
+        let _ = app_server.dispatch(ClientRequest::ItemAppend {
+            thread_id: wake.thread_id.clone(),
+            turn_id: turn_id.clone(),
+            item: ThreadItem::AssistantMessage {
+                id: item_id,
+                text: result.final_text.clone(),
+                model: Some(cfg.model.clone()),
+                confirmed_model: None,
+            },
+        });
+    }
+
+    if app_server
+        .dispatch(ClientRequest::ThreadModelContextReplace {
+            thread_id: wake.thread_id.clone(),
+            messages: agent.session.full_messages(),
+        })
+        .is_err()
+    {
+        fail_reserved_wake(
+            app_server.as_ref(),
+            &wake.thread_id,
+            turn_id,
+            &goal,
+            "checkpoint-failed",
+        );
+        report.failed_wakes += 1;
+        return;
+    }
+
+    if app_server
+        .dispatch(ClientRequest::TurnComplete {
+            thread_id: wake.thread_id.clone(),
+            turn_id,
+            status: TurnStatus::Completed,
+            error: None,
+            usage: ProtocolTurnUsage {
+                tokens: result.usage,
+                estimated_cost: round_estimated_cost.as_ref().map(|(_, cost)| *cost),
+                currency: round_estimated_cost.map(|(currency, _)| currency),
+            },
+        })
+        .is_err()
+    {
+        let _ = app_server.disarm_goal_if_matches(&wake.thread_id, &goal_ref(&goal));
+        report.failed_wakes += 1;
+        return;
+    }
+
+    report.executed_wakes.push(DaemonWakeOutcome {
+        thread_id: wake.thread_id.to_string(),
+        workspace: wake.workspace,
+        goal_id: goal.goal.id.to_string(),
+        round,
+        trigger_source: wake.event.source,
+        event_digest: wake.event.event_digest,
+        stop_reason: result.stop_reason,
+        staged_drafts,
+        final_text: result.final_text,
+        prompt_tokens,
+        completion_tokens,
+    });
+}
+
+async fn build_daemon_agent(
+    args: &Args,
+    workspace: &Path,
+    thread_id: &ThreadId,
+    harness_profile: &str,
+    seed_messages: Vec<Value>,
+    app_server: Arc<AppServer<JsonThreadStore>>,
+    provider_override: Option<ProviderFactoryOverride<'_>>,
+) -> Result<(AgentLoop, Config), String> {
+    let cfg = load_config(Overrides {
+        workspace: Some(workspace.to_path_buf()),
+        model: args.model.clone(),
+        sandbox_mode: args.sandbox.clone(),
+        approval_policy: args.approval.clone(),
+        max_iterations: args.max_iterations,
+        max_tool_calls: args.max_tool_calls,
+        max_parallel_tool_calls: args.max_parallel_tool_calls,
+        context_edit_enabled: args.disable_context_edit.then_some(false),
+        context_edit_max_chars: args.context_edit_max_chars,
+        context_edit_keep_recent_messages: args.context_edit_keep_recent_messages,
+        context_edit_max_tool_result_chars: args.context_edit_max_tool_result_chars,
+        profile: args.profile.clone(),
+        ..Default::default()
+    })
+    .map_err(|error| error.to_string())?;
+
+    if provider_override.is_none() {
+        cfg.validate().map_err(|error| error.to_string())?;
+    }
+
+    let runtime_profile = runtime_profile_for_args(&cfg, args);
+    let mut memory_store = MemoryStore::new(cfg.workspace.join(".wcx").join("memory"));
+    memory_store.set_feedback_mode(&cfg.feedback_memory);
+    let memory = Rc::new(memory_store);
+    let _ = memory.consolidate(0.85);
+    let genome = Genome::from_env();
+    let base_prompt = genome.base_system_prompt(SYSTEM_PROMPT).to_string();
+    let plan_note = if runtime_profile.permissions.plan_mode {
+        PLAN_MODE_NOTE.to_string()
+    } else {
+        String::new()
+    };
+    let mut hooks = cfg.hooks.clone();
+    hooks.extend(
+        discover_codex_hooks(&cfg.workspace)
+            .map_err(|error| format!("failed to load workspace hooks: {error}"))?,
+    );
+    let sources = RuntimeContextSources::new(
+        load_workspace_instructions(&cfg.workspace, 16_000),
+        discover_skills(&cfg.workspace),
+        plan_note,
+    )
+    .with_memory(memory)
+    .with_hooks(hooks)
+    .with_genome(genome);
+
+    let mut runtime = ConfiguredHarnessRuntime::new(
+        cfg.clone(),
+        cfg.model.clone(),
+        runtime_profile.clone(),
+    );
+    if !harness_profile.trim().is_empty() {
+        runtime = runtime.with_harness_profile(harness_profile.to_string());
+    }
+
+    let bindings = RuntimeHostBindings {
+        approver: Some(Rc::new(UnattendedCliApprover)),
+        questioner: Some(Rc::new(UnattendedCliQuestioner)),
+        grants: Some(Rc::new(RefCell::new(SessionGrants::default()))),
+        goal_service: Some(Rc::new(DaemonGoalToolService {
+            app_server,
+            thread_id: thread_id.clone(),
+        })),
+    };
+
+    let mut tools = runtime
+        .build_tools(cfg.workspace.clone(), sources, bindings)
+        .map_err(|error| format!("Harness build failed: {error}"))?;
+    let _ = attach_mcp(&cfg, args.mcp, &mut tools).await?;
+
+    let system_prompt = tools
+        .service::<ContextServiceDescriptor>("context")
+        .ok_or_else(|| "Harness context service is not enabled".to_string())?
+        .assemble(base_prompt);
+
+    let log_path = cfg
+        .workspace
+        .join(".watchcat")
+        .join("sessions")
+        .join(format!("{}.jsonl", sanitize_thread_stem(thread_id.as_str())));
+    let session = if seed_messages.is_empty() {
+        Session::with_log(system_prompt, Some(log_path))
+    } else {
+        Session::fork(system_prompt, seed_messages, Some(log_path))
+    };
+
+    let base_agent = match provider_override {
+        Some(make_provider) => AgentLoop::new(make_provider(&cfg), tools, session),
+        None => AgentLoop::from_runtime_services(tools, session)?,
+    };
+    let mut agent = runtime_profile.apply(base_agent);
+    agent.feedback_memory_mode = cfg.feedback_memory.clone();
+    agent.verification.apply_setting(&cfg.jev_mode);
+    Ok((agent, cfg))
+}
+
+fn durable_checkpoint(
+    app_server: &AppServer<JsonThreadStore>,
+    thread_id: &ThreadId,
+) -> Result<(), String> {
+    let thread = app_server
+        .dispatch(ClientRequest::ThreadRead {
+            thread_id: thread_id.clone(),
+        })
+        .map_err(|_| "thread checkpoint unavailable".to_string())?;
+    let ResponsePayload::Thread(thread) = thread.response.payload else {
+        return Err("thread checkpoint returned an unexpected payload".into());
+    };
+    if thread
+        .turns
+        .last()
+        .is_some_and(|turn| turn.status == TurnStatus::Running)
+    {
+        return Err("previous turn is still running".into());
+    }
+    app_server
+        .dispatch(ClientRequest::ThreadModelContextRead {
+            thread_id: thread_id.clone(),
+        })
+        .map(|_| ())
+        .map_err(|_| "model context checkpoint unavailable".to_string())
+}
+
+fn read_thread_harness_profile(
+    app_server: &AppServer<JsonThreadStore>,
+    thread_id: &ThreadId,
+) -> String {
+    app_server
+        .dispatch(ClientRequest::ThreadRead {
+            thread_id: thread_id.clone(),
+        })
+        .ok()
+        .and_then(|outcome| match outcome.response.payload {
+            ResponsePayload::Thread(thread) => Some(thread.metadata.harness_profile),
+            _ => None,
+        })
+        .filter(|profile| !profile.trim().is_empty())
+        .unwrap_or_else(|| "full".to_string())
+}
+
+fn read_goal_seed_messages(
+    app_server: &AppServer<JsonThreadStore>,
+    thread_id: &ThreadId,
+    current_turn: &TurnId,
+) -> Vec<Value> {
+    if let Ok(outcome) = app_server.dispatch(ClientRequest::ThreadModelContextRead {
+        thread_id: thread_id.clone(),
+    }) {
+        if let ResponsePayload::ModelContext(Some(context)) = outcome.response.payload {
+            if !context.messages.is_empty() {
+                return context.messages;
+            }
+        }
+    }
+    app_server
+        .dispatch(ClientRequest::ThreadRead {
+            thread_id: thread_id.clone(),
+        })
+        .ok()
+        .and_then(|outcome| match outcome.response.payload {
+            ResponsePayload::Thread(thread) => Some(
+                thread
+                    .turns
+                    .into_iter()
+                    .filter(|turn| &turn.id != current_turn)
+                    .flat_map(|turn| turn.items)
+                    .filter_map(|item| match item {
+                        ThreadItem::UserMessage { text, .. }
+                        | ThreadItem::GoalMessage { text, .. } => {
+                            Some(json!({"role": "user", "content": text}))
+                        }
+                        ThreadItem::AssistantMessage { text, .. } => {
+                            Some(json!({"role": "assistant", "content": text}))
+                        }
+                        _ => None,
+                    })
+                    .collect(),
+            ),
+            _ => None,
+        })
+        .unwrap_or_default()
+}
+
+fn fail_reserved_wake(
+    app_server: &AppServer<JsonThreadStore>,
+    thread_id: &ThreadId,
+    turn_id: TurnId,
+    goal: &GoalView,
+    code: &str,
+) {
+    let _ = GoalRoundDriver::new(app_server).fail_reserved(
+        thread_id,
+        turn_id,
+        goal_ref(goal),
+        code,
+        "The headless background patrol worker stopped before the round could be committed.",
+    );
+}
+
+fn goal_ref(goal: &GoalView) -> GoalRef {
+    GoalRef {
+        id: goal.goal.id.clone(),
+        revision: goal.goal.revision,
+    }
+}
+
+fn sanitize_thread_stem(id: &str) -> String {
+    id.chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.') {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+fn normalize_workspace_key(path: &Path) -> String {
+    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let raw = resolved.to_string_lossy();
+    let trimmed = raw.trim_end_matches(['/', '\\']);
+    if cfg!(windows) {
+        trimmed.to_lowercase()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn workspace_matches(candidate: &Path, filter: &Path) -> bool {
+    normalize_workspace_key(candidate) == normalize_workspace_key(filter)
+}
+
+fn daemon_now_millis() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+        .try_into()
+        .unwrap_or(i64::MAX)
+}
+
+pub(crate) fn format_daemon_cycle_report(report: &DaemonCycleReport) -> String {
+    let mut lines = vec![format!(
+        "[wcx-daemon] eligible_goals={} newly_armed={} connectors_polled={}/{} events_emitted={} wakes_planned={} wakes_executed={} suppressed={} failed={}",
+        report.eligible_goals,
+        report.newly_armed_goals,
+        report.polled_connectors,
+        report.polled_workspaces,
+        report.emitted_connector_events,
+        report.planned_wakes,
+        report.executed_wakes.len(),
+        report.suppressed_wakes,
+        report.failed_wakes,
+    )];
+    for err in &report.connector_errors {
+        lines.push(format!("  connector_error: {err}"));
+    }
+    for wake in &report.executed_wakes {
+        lines.push(format!(
+            "  wake thread={} goal={} round={} source={} digest={} status={} staged_drafts={} tokens={}+{}",
+            wake.thread_id,
+            wake.goal_id,
+            wake.round,
+            wake.trigger_source,
+            wake.event_digest,
+            wake.stop_reason,
+            wake.staged_drafts,
+            wake.prompt_tokens,
+            wake.completion_tokens,
+        ));
+    }
+    lines.join("\n")
+}

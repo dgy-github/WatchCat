@@ -40,6 +40,15 @@ pub trait AppServerAdapter {
     ) -> Result<(), String> {
         Err("当前宿主未提供长期目标自动续轮".to_string())
     }
+    /// Notify the host background daemon that a `Schedule` or `EventWatch`
+    /// Goal is now armed without starting an immediate `Continuous` burst.
+    fn arm_background_goal(
+        &self,
+        _thread_id: &wcx_protocol::ThreadId,
+        _goal: &wcx_protocol::GoalRef,
+    ) -> Result<(), String> {
+        Ok(())
+    }
     fn runtime_status(&self) -> Result<serde_json::Value, String>;
     fn refresh_ready(&self) -> Result<(), String>;
     fn set_workspace(&self, path: String) -> Result<String, String>;

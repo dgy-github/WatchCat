@@ -1,6 +1,8 @@
 import type { CheckpointController } from "./checkpoint-controller.svelte";
+import type { ConnectorController } from "./connector-controller.svelte";
 import type { FileBrowserController } from "./file-browser-controller.svelte";
 import type { GitWorkspaceController } from "./git-workspace-controller.svelte";
+import type { InboxController } from "./inbox-controller.svelte";
 import type { MemoryController } from "./memory-controller.svelte";
 import type { ThreadController } from "./thread-controller.svelte";
 
@@ -14,8 +16,12 @@ export class PanelController {
     private readonly checkpoints: CheckpointController,
     private readonly memory: MemoryController,
     private readonly thread: ThreadController,
+    private readonly inbox: InboxController,
+    private readonly connectors: ConnectorController,
   ) {}
 
+  openInbox = async (): Promise<void> => this.toggle("inbox", this.inbox.refresh);
+  openConnectors = async (): Promise<void> => this.toggle("connectors", this.connectors.refresh);
   openFiles = async (): Promise<void> => this.toggle("files", () => this.files.load(""));
   openBranches = async (): Promise<void> => this.toggle("branches", this.git.refreshBranches);
   openDiff = async (): Promise<void> => this.toggle("diff", this.git.loadDiff);
@@ -29,13 +35,19 @@ export class PanelController {
     this.git.reset();
     this.checkpoints.reset();
     this.memory.reset();
+    this.inbox.reset();
+    this.connectors.reset();
+    void this.inbox.refreshQuiet();
+    void this.connectors.refreshQuiet();
   };
 
   reload = async (): Promise<void> => {
     const generation = ++this.requestGeneration;
     const panel = this.current;
     try {
-      if (panel === "files") await this.files.load(this.files.path);
+      if (panel === "inbox") await this.inbox.refresh();
+      else if (panel === "connectors") await this.connectors.refresh();
+      else if (panel === "files") await this.files.load(this.files.path);
       else if (panel === "branches") await this.git.refreshBranches();
       else if (panel === "diff") await this.git.loadDiff();
       else if (panel === "memory") await this.memory.refresh();

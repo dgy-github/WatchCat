@@ -14,6 +14,8 @@
   import { FileBrowserController } from "./lib/file-browser-controller.svelte";
   import { GitWorkspaceController } from "./lib/git-workspace-controller.svelte";
   import { CheckpointController } from "./lib/checkpoint-controller.svelte";
+  import { ConnectorController } from "./lib/connector-controller.svelte";
+  import { InboxController } from "./lib/inbox-controller.svelte";
   import { MemoryController } from "./lib/memory-controller.svelte";
   import { ForgeController } from "./lib/forge-controller.svelte";
   import { PluginController } from "./lib/plugin-controller.svelte";
@@ -65,6 +67,12 @@
   const gitWorkspace = new GitWorkspaceController(note, workspace);
   const checkpointController = new CheckpointController(note, () => thread.busy, workspace);
   const memoryController = new MemoryController(note, workspace);
+  const inboxController = new InboxController(note, workspace, () => {
+    if (panels.current === "memory" || memoryController.outcomeReport) {
+      void memoryController.load().catch(() => {});
+    }
+  });
+  const connectorController = new ConnectorController(note, workspace);
   const forgeController = new ForgeController(note, workspace);
   const pluginController = new PluginController(note);
   const dshSlots = new DshSlotController(pluginController);
@@ -79,7 +87,7 @@
     modelControls.applyModel,
     (priceIn, priceOut, currency) => usage.setPrice(priceIn, priceOut, currency),
   );
-  const panels = new PanelController(fileBrowser, gitWorkspace, checkpointController, memoryController, thread);
+  const panels = new PanelController(fileBrowser, gitWorkspace, checkpointController, memoryController, thread, inboxController, connectorController);
   const slashController = new SlashController(
     () => composer.input,
     (value) => (composer.input = value),
@@ -90,6 +98,8 @@
       openModel: () => (modelControls.modelMenuOpen = true),
       openSettings: () => void openSettings(),
       showUsage: () => thread.messages.push({ role: "note", text: usage.summary() }),
+      openInbox: () => void panels.openInbox(),
+      openConnectors: () => void panels.openConnectors(),
       openHistory: () => { threadLifecycle.historyOpen = true; void threadLifecycle.refresh(); },
       openCheckpoints: () => void panels.openCheckpoints(), openFiles: () => void panels.openFiles(), openDiff: () => void panels.openDiff(),
       openBranches: () => void panels.openBranches(), openMemory: () => void panels.openMemory(),
@@ -108,13 +118,28 @@
   );
   let observedGoalThread = "";
   let observedGoalBusy = false;
+  let observedRunningSessions = new Set<string>();
   $effect(() => {
     const threadId = thread.currentId;
     const busy = thread.busy;
+    const running = thread.runningSessions;
+    const turnJustFinished = observedGoalBusy && !busy;
+    let anySessionFinished = false;
+    for (const prev of observedRunningSessions) {
+      if (!running.has(prev)) {
+        anySessionFinished = true;
+        break;
+      }
+    }
     if (!threadId) goalController.clear();
-    else if (threadId !== observedGoalThread || (observedGoalBusy && !busy)) void goalController.refresh(threadId);
+    else if (threadId !== observedGoalThread || turnJustFinished) void goalController.refresh(threadId);
+    if (turnJustFinished || anySessionFinished) {
+      void inboxController.refreshQuiet();
+      if (panels.current === "connectors") void connectorController.refreshQuiet();
+    }
     observedGoalThread = threadId;
     observedGoalBusy = busy;
+    observedRunningSessions = new Set(running);
   });
 
   let scroller = $state<HTMLDivElement>();
@@ -135,6 +160,8 @@
         if (!disposed) console.error("插件加载失败", error);
       });
       void forgeController.refresh();
+      void inboxController.refreshQuiet();
+      void connectorController.refreshQuiet();
     })().catch((error) => {
       if (disposed) return;
       console.error("应用启动失败", error);
@@ -193,6 +220,10 @@
       rightPanel={panels.current}
       bind:activeView
       toggleSidebar={sidebar.toggle}
+      openInbox={panels.openInbox}
+      inboxPendingCount={inboxController.pendingCount}
+      openConnectors={panels.openConnectors}
+      connectorActiveCount={connectorController.enabledCount}
       openFiles={panels.openFiles}
       openDiff={panels.openDiff}
       openBranches={panels.openBranches}
@@ -248,6 +279,7 @@
       bind:goalMenuOpen={goalController.menuOpen}
       pauseGoal={goalController.pause}
       resumeGoal={goalController.resume}
+      openConnectors={panels.openConnectors}
       busy={thread.busy}
       switching={thread.switching}
       workspace={runtime.workspace}
@@ -294,7 +326,7 @@
   <DshSlotOverlay controller={dshSlots} />
   <AppUtilityPanels
     {panels} {checkpointController} {thread} {gitWorkspace} {runtime} {fileBrowser}
-    {threadLifecycle} {memoryController} {forgeController} {settingsController} {pluginController} {modelControls} {composer}
+    {threadLifecycle} {memoryController} {inboxController} {connectorController} {goalController} {forgeController} {settingsController} {pluginController} {modelControls} {composer}
     bind:themeMode setThemeMode={setTheme}
   />
   </div>

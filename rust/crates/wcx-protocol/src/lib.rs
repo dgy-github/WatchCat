@@ -60,6 +60,326 @@ pub struct GoalBlockReason {
     pub message: String,
 }
 
+/// Scheduling wake contract for a durable Personal Agent goal.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "mode",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum GoalWakePolicy {
+    /// Traditional multi-round continuation in one active burst.
+    #[default]
+    Continuous,
+    /// Periodic digest or check-in schedule (cron expression or named window).
+    Schedule {
+        cron_or_window: String,
+    },
+    /// External event watch (MCP resource, inbox/calendar webhook, file watcher).
+    EventWatch {
+        source: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        filter: Option<String>,
+    },
+}
+
+/// External or scheduled signal evaluated by `TriggerGate` before admitting a
+/// paid model round on an active durable Goal.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TriggerEvent {
+    pub source: String,
+    pub event_digest: String,
+    pub summary: String,
+    pub day_utc: String,
+}
+
+/// Deterministic pre-triage verdict returned by [`GoalSnapshot::evaluate_trigger`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "verdict",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum TriggerGateVerdict {
+    Admit,
+    DuplicateDigest,
+    SourceMismatch {
+        expected: String,
+        actual: String,
+    },
+    FilterMismatch {
+        filter: String,
+    },
+    DailyQuotaReached {
+        limit: u32,
+    },
+}
+
+/// Decomposed UTC civil timestamp used for deterministic schedule/cron matching.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UtcDateTime {
+    pub year: i64,
+    pub month: u32,
+    pub day: u32,
+    pub hour: u32,
+    pub minute: u32,
+    /// `0` = Sunday .. `6` = Saturday.
+    pub weekday_sun0: u32,
+}
+
+/// Decompose epoch milliseconds into UTC civil components.
+pub fn decompose_utc_millis(epoch_ms: i64) -> UtcDateTime {
+    let days = epoch_ms.div_euclid(86_400_000);
+    let ms_of_day = epoch_ms.rem_euclid(86_400_000);
+    let hour = (ms_of_day / 3_600_000) as u32;
+    let minute = ((ms_of_day % 3_600_000) / 60_000) as u32;
+    let weekday_sun0 = (days + 4).rem_euclid(7) as u32;
+
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let month = (if mp < 10 { mp + 3 } else { mp - 9 }) as u32;
+    let year = if month <= 2 { y + 1 } else { y };
+    UtcDateTime {
+        year,
+        month,
+        day,
+        hour,
+        minute,
+        weekday_sun0,
+    }
+}
+
+/// Format epoch milliseconds into a UTC calendar day (`YYYY-MM-DD`).
+pub fn utc_day_string(epoch_ms: i64) -> String {
+    let dt = decompose_utc_millis(epoch_ms);
+    format!("{:04}-{:02}-{:02}", dt.year, dt.month, dt.day)
+}
+
+fn parse_schedule_interval_ms(spec: &str) -> Option<(i64, String)> {
+    let trimmed = spec.trim().to_ascii_lowercase();
+    let body = trimmed
+        .strip_prefix("every ")
+        .map(str::trim)
+        .unwrap_or(trimmed.as_str());
+    let digits_len = body.bytes().take_while(u8::is_ascii_digit).count();
+    if digits_len == 0 || digits_len == body.len() {
+        return None;
+    }
+    let count: i64 = body[..digits_len].parse().ok()?;
+    if count <= 0 {
+        return None;
+    }
+    let unit = body[digits_len..].trim();
+    let (mult_ms, unit_tag) = match unit {
+        "m" | "min" | "mins" | "minute" | "minutes" => (60_000_i64, "m"),
+        "h" | "hr" | "hrs" | "hour" | "hours" => (3_600_000_i64, "h"),
+        "d" | "day" | "days" => (86_400_000_i64, "d"),
+        _ => return None,
+    };
+    let interval_ms = count.checked_mul(mult_ms)?;
+    if interval_ms < 60_000 {
+        return None;
+    }
+    Some((interval_ms, format!("{count}{unit_tag}")))
+}
+
+fn cron_field_matches(field: &str, value: u32, min: u32, max: u32, sunday_alias_7: bool) -> Result<bool, String> {
+    let normalize = |raw: u32| -> Result<u32, String> {
+        if sunday_alias_7 && raw == 7 {
+            return Ok(0);
+        }
+        if raw < min || raw > max {
+            return Err(format!("cron value {raw} out of bounds {min}..={max}"));
+        }
+        Ok(raw)
+    };
+    let mut any_match = false;
+    for part in field.split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            return Err("empty cron list element".into());
+        }
+        let (range_part, step) = match part.split_once('/') {
+            Some((lhs, rhs)) => {
+                let s: u32 = rhs
+                    .parse()
+                    .map_err(|_| format!("invalid cron step '{rhs}'"))?;
+                if s == 0 {
+                    return Err("cron step cannot be 0".into());
+                }
+                (lhs.trim(), s)
+            }
+            None => (part, 1),
+        };
+        if range_part == "*" {
+            if (value >= min && value <= max) && (value - min) % step == 0 {
+                any_match = true;
+            }
+        } else if let Some((start_s, end_s)) = range_part.split_once('-') {
+            let start_raw: u32 = start_s
+                .trim()
+                .parse()
+                .map_err(|_| format!("invalid cron number '{start_s}'"))?;
+            let end_raw: u32 = end_s
+                .trim()
+                .parse()
+                .map_err(|_| format!("invalid cron number '{end_s}'"))?;
+            let raw_max = if sunday_alias_7 { 7 } else { max };
+            if start_raw < min || start_raw > raw_max {
+                return Err(format!("cron value {start_raw} out of bounds {min}..={raw_max}"));
+            }
+            if end_raw < min || end_raw > raw_max {
+                return Err(format!("cron value {end_raw} out of bounds {min}..={raw_max}"));
+            }
+            if start_raw > end_raw {
+                return Err(format!("invalid cron range {start_raw}-{end_raw}"));
+            }
+            if sunday_alias_7 && value == 0 && (start_raw == 0 || end_raw == 7) {
+                if start_raw == 0 || (7 - start_raw) % step == 0 {
+                    any_match = true;
+                }
+            } else if value >= start_raw && value <= end_raw && (value - start_raw) % step == 0 {
+                any_match = true;
+            }
+        } else {
+            if step != 1 {
+                return Err(format!("cron step requires '*' or range in '{part}'"));
+            }
+            let exact = normalize(range_part.parse().map_err(|_| format!("invalid cron literal '{range_part}'"))?)?;
+            if value == exact {
+                any_match = true;
+            }
+        }
+    }
+    Ok(any_match)
+}
+
+fn parse_and_match_cron(expr: &str, dt: UtcDateTime) -> Result<bool, String> {
+    let fields: Vec<&str> = expr.split_whitespace().collect();
+    if fields.len() != 5 {
+        return Err("cron expression must have 5 fields (min hour dom month dow)".into());
+    }
+    let min_ok = cron_field_matches(fields[0], dt.minute, 0, 59, false)?;
+    let hour_ok = cron_field_matches(fields[1], dt.hour, 0, 23, false)?;
+    let dom_ok = cron_field_matches(fields[2], dt.day, 1, 31, false)?;
+    let month_ok = cron_field_matches(fields[3], dt.month, 1, 12, false)?;
+    let dow_ok = cron_field_matches(fields[4], dt.weekday_sun0, 0, 6, true)?;
+    let day_ok = if fields[2].trim() != "*" && fields[4].trim() != "*" {
+        dom_ok || dow_ok
+    } else {
+        dom_ok && dow_ok
+    };
+    Ok(min_ok && hour_ok && month_ok && day_ok)
+}
+
+/// Validate a [`GoalWakePolicy`] before persisting it on a Goal.
+pub fn validate_wake_policy(policy: &GoalWakePolicy) -> Result<(), String> {
+    match policy {
+        GoalWakePolicy::Continuous => Ok(()),
+        GoalWakePolicy::Schedule { cron_or_window } => {
+            let spec = cron_or_window.trim();
+            if spec.is_empty() {
+                return Err("schedule cron_or_window must not be empty".into());
+            }
+            let lower = spec.to_ascii_lowercase();
+            if matches!(
+                lower.as_str(),
+                "hourly"
+                    | "daily"
+                    | "morning"
+                    | "workday_morning"
+                    | "noon"
+                    | "midday"
+                    | "afternoon"
+                    | "evening"
+                    | "night"
+            ) || parse_schedule_interval_ms(&lower).is_some()
+            {
+                return Ok(());
+            }
+            let probe = decompose_utc_millis(0);
+            parse_and_match_cron(spec, probe).map(|_| ()).map_err(|err| {
+                format!(
+                    "unsupported schedule '{spec}' (expected window like morning/hourly/daily, interval like 'every 30m', or 5-field cron): {err}"
+                )
+            })
+        }
+        GoalWakePolicy::EventWatch { source, .. } => {
+            if source.trim().is_empty() {
+                return Err("event_watch source must not be empty".into());
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Evaluate whether a `Schedule` specification (`cron_or_window`) is currently due at
+/// `epoch_ms`, returning a deterministic [`TriggerEvent`] whose `event_digest` prevents
+/// duplicate firing within the same window, interval bucket, or cron minute.
+pub fn evaluate_schedule_trigger(cron_or_window: &str, epoch_ms: i64) -> Option<TriggerEvent> {
+    let spec = cron_or_window.trim();
+    if spec.is_empty() {
+        return None;
+    }
+    let dt = decompose_utc_millis(epoch_ms);
+    let day_utc = format!("{:04}-{:02}-{:02}", dt.year, dt.month, dt.day);
+    let lower = spec.to_ascii_lowercase();
+
+    let digest = match lower.as_str() {
+        "hourly" => Some(format!("schedule:hourly:{day_utc}T{:02}", dt.hour)),
+        "daily" => Some(format!("schedule:daily:{day_utc}")),
+        "morning" if (8..12).contains(&dt.hour) => Some(format!("schedule:morning:{day_utc}")),
+        "workday_morning" if (1..=5).contains(&dt.weekday_sun0) && (8..12).contains(&dt.hour) => {
+            Some(format!("schedule:workday_morning:{day_utc}"))
+        }
+        "noon" | "midday" if (12..14).contains(&dt.hour) => {
+            Some(format!("schedule:noon:{day_utc}"))
+        }
+        "afternoon" if (14..18).contains(&dt.hour) => {
+            Some(format!("schedule:afternoon:{day_utc}"))
+        }
+        "evening" if (18..22).contains(&dt.hour) => Some(format!("schedule:evening:{day_utc}")),
+        "night" if dt.hour >= 22 || dt.hour < 6 => {
+            let night_day = if dt.hour < 6 {
+                utc_day_string(epoch_ms - 86_400_000)
+            } else {
+                day_utc
+            };
+            Some(format!("schedule:night:{night_day}"))
+        }
+        _ => {
+            if let Some((interval_ms, canonical)) = parse_schedule_interval_ms(&lower) {
+                let bucket = epoch_ms.div_euclid(interval_ms);
+                Some(format!("schedule:interval:{canonical}:b{bucket}"))
+            } else if parse_and_match_cron(spec, dt).ok()? {
+                Some(format!(
+                    "schedule:cron:{day_utc}T{:02}:{:02}",
+                    dt.hour, dt.minute
+                ))
+            } else {
+                None
+            }
+        }
+    }?;
+
+    Some(TriggerEvent {
+        source: "schedule".to_string(),
+        event_digest: digest,
+        summary: format!(
+            "Scheduled wake ({spec}) at {day_utc} {:02}:{:02} UTC",
+            dt.hour, dt.minute
+        ),
+        day_utc,
+    })
+}
+
 /// Durable goal state. Automatic scheduling authority is deliberately absent:
 /// `armed` / `disarmed` belongs to the live App Server runtime and is reset on
 /// every lifecycle replacement or restart.
@@ -74,8 +394,66 @@ pub struct GoalSnapshot {
     pub blocked_reason: Option<GoalBlockReason>,
     pub max_goal_rounds: u32,
     pub rounds_started: u32,
+    #[serde(default)]
+    pub wake_policy: GoalWakePolicy,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_rounds_per_day: Option<u32>,
+    #[serde(default)]
+    pub rounds_started_today: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_day_utc: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_event_digest: Option<String>,
     pub created_at: i64,
     pub updated_at: i64,
+}
+
+impl GoalSnapshot {
+    /// Effective rounds consumed on `day_utc`, resetting automatically across UTC midnight.
+    pub fn effective_rounds_today(&self, day_utc: &str) -> u32 {
+        if self.quota_day_utc.as_deref() == Some(day_utc) {
+            self.rounds_started_today
+        } else {
+            0
+        }
+    }
+
+    /// Zero-LLM pre-execution `TriggerGate` check for event/schedule wakes.
+    pub fn evaluate_trigger(&self, event: &TriggerEvent) -> TriggerGateVerdict {
+        let digest = event.event_digest.trim();
+        if !digest.is_empty() && self.last_event_digest.as_deref() == Some(digest) {
+            return TriggerGateVerdict::DuplicateDigest;
+        }
+        if let Some(limit) = self.max_rounds_per_day {
+            if self.effective_rounds_today(&event.day_utc) >= limit {
+                return TriggerGateVerdict::DailyQuotaReached { limit };
+            }
+        }
+        if let GoalWakePolicy::EventWatch { source, filter } = &self.wake_policy {
+            let expected = source.trim();
+            let actual = event.source.trim();
+            if expected != "*" && !expected.is_empty() && !expected.eq_ignore_ascii_case(actual) {
+                return TriggerGateVerdict::SourceMismatch {
+                    expected: expected.to_string(),
+                    actual: actual.to_string(),
+                };
+            }
+            if let Some(raw_filter) = filter.as_deref().map(str::trim).filter(|f| !f.is_empty()) {
+                let hay = event.summary.to_lowercase();
+                let matched = raw_filter
+                    .split('|')
+                    .map(str::trim)
+                    .filter(|term| !term.is_empty())
+                    .any(|term| hay.contains(&term.to_lowercase()));
+                if !matched {
+                    return TriggerGateVerdict::FilterMismatch {
+                        filter: raw_filter.to_string(),
+                    };
+                }
+            }
+        }
+        TriggerGateVerdict::Admit
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -133,6 +511,8 @@ pub enum ThreadItem {
         goal_id: GoalId,
         revision: u64,
         round: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        event_digest: Option<String>,
     },
     AssistantMessage {
         id: ItemId,
@@ -359,6 +739,13 @@ pub enum ClientRequest {
         objective: String,
         max_goal_rounds: u32,
     },
+    GoalConfigureWake {
+        thread_id: ThreadId,
+        goal: GoalRef,
+        wake_policy: GoalWakePolicy,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_rounds_per_day: Option<u32>,
+    },
     GoalPause {
         thread_id: ThreadId,
         goal: GoalRef,
@@ -386,6 +773,8 @@ pub enum ClientRequest {
         goal: GoalRef,
         round: u32,
         prompt: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        event_digest: Option<String>,
     },
     ThreadFork {
         thread_id: ThreadId,

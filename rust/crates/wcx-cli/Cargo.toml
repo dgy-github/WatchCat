@@ -18,6 +18,8 @@ wcx-tools = { path = "../wcx-tools" }
 wcx-app-server = { path = "../wcx-app-server" }
 wcx-protocol = { path = "../wcx-protocol" }
 wcx-thread-store = { path = "../wcx-thread-store" }
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
 tokio = { version = "1", features = ["rt", "time", "macros"] }
 async-trait = "0.1"

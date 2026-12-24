@@ -1,6 +1,13 @@
 use super::*;
 use wcx_protocol::{GoalActivation, GoalPhase, GoalRef, TurnStatus};
 
+fn expect_goal(outcome: DispatchOutcome) -> wcx_protocol::GoalView {
+    let ResponsePayload::Goal(Some(goal)) = outcome.response.payload else {
+        panic!("expected goal");
+    };
+    goal
+}
+
 fn armed_goal(
     server: &AppServer<JsonThreadStore>,
     thread_id: &ThreadId,
@@ -211,4 +218,245 @@ fn queue_failure_finishes_turn_and_blocks_goal_without_raw_error() {
         thread.turns[0].error.as_deref(),
         Some("automatic goal round could not start")
     );
+}
+
+#[test]
+fn reserve_triggered_deduplicates_event_digest_and_tracks_daily_counter() {
+    let server = server();
+    let thread_id = ThreadId::new("trigger-dedup").unwrap();
+    armed_goal(&server, &thread_id, 5);
+    let event = wcx_protocol::TriggerEvent {
+        source: "inbox".into(),
+        event_digest: "mail-sha256-001".into(),
+        summary: "Client requested Q4 quote draft".into(),
+        day_utc: "2026-12-23".into(),
+    };
+    let first = GoalRoundDriver::new(&server)
+        .reserve_triggered(&thread_id, TurnId::new("trig-1").unwrap(), &event, || {
+            Ok(())
+        })
+        .unwrap();
+    let TriggeredGoalDriveOutcome::Drive(GoalRoundDriveOutcome::Reserved {
+        turn_id,
+        goal,
+        prompt,
+    }) = first
+    else {
+        panic!("expected reserved triggered round");
+    };
+    assert_eq!(goal.goal.rounds_started, 1);
+    assert_eq!(goal.goal.rounds_started_today, 1);
+    assert_eq!(
+        goal.goal.last_event_digest.as_deref(),
+        Some("mail-sha256-001")
+    );
+    assert!(prompt.contains("stage_draft"));
+
+    server
+        .dispatch(ClientRequest::TurnComplete {
+            thread_id: thread_id.clone(),
+            turn_id,
+            status: TurnStatus::Completed,
+            error: None,
+            usage: Default::default(),
+        })
+        .unwrap();
+
+    let duplicate = GoalRoundDriver::new(&server)
+        .reserve_triggered(&thread_id, TurnId::new("trig-dup").unwrap(), &event, || {
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(
+        duplicate,
+        TriggeredGoalDriveOutcome::Suppressed(wcx_protocol::TriggerGateVerdict::DuplicateDigest)
+    );
+    assert_eq!(read_goal(&server, &thread_id).goal.rounds_started, 1);
+}
+
+#[test]
+fn schedule_and_event_watch_scheduler_loops_enforce_dedup_quota_and_fifo_trigger_dropbox() {
+    let ws = std::env::temp_dir().join(format!(
+        "wcx-scheduler-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let triggers_dir = ws.join(".wcx").join("triggers");
+    std::fs::create_dir_all(&triggers_dir).unwrap();
+
+    // At 2026-12-23 09:15 UTC (morning), align server clock so quota_day_utc matches "2026-12-23"
+    let wed_0915_utc = 1_798_017_300_000_i64;
+    let store_path = std::env::temp_dir().join(format!(
+        "wcx-app-server-sched-{}-{}.json",
+        std::process::id(),
+        TEST_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_file(&store_path);
+    let server = AppServer::new(
+        Arc::new(JsonThreadStore::open(store_path).unwrap()),
+        move || wed_0915_utc,
+    );
+    let sched_tid = ThreadId::new("thread-sched-morning").unwrap();
+    let watch_tid = ThreadId::new("thread-watch-mail").unwrap();
+
+    for tid in [&sched_tid, &watch_tid] {
+        server
+            .dispatch(ClientRequest::ThreadCreate {
+                thread_id: Some(tid.clone()),
+                workspace: ws.to_string_lossy().to_string(),
+                title: tid.to_string(),
+                harness_profile: "full".into(),
+            })
+            .unwrap();
+    }
+
+    // 1) Configure a Schedule goal ("morning", max_rounds_per_day = 1) and arm it
+    let created_sched = expect_goal(
+        server
+            .dispatch(ClientRequest::GoalCreate {
+                thread_id: sched_tid.clone(),
+                objective: "Prepare morning inbox digest".into(),
+                max_goal_rounds: 10,
+            })
+            .unwrap(),
+    );
+    let configured_sched = expect_goal(
+        server
+            .dispatch(ClientRequest::GoalConfigureWake {
+                thread_id: sched_tid.clone(),
+                goal: GoalRef {
+                    id: created_sched.goal.id,
+                    revision: created_sched.goal.revision,
+                },
+                wake_policy: wcx_protocol::GoalWakePolicy::Schedule {
+                    cron_or_window: "morning".into(),
+                },
+                max_rounds_per_day: Some(1),
+            })
+            .unwrap(),
+    );
+    assert_eq!(
+        configured_sched.activation,
+        wcx_protocol::GoalActivation::Disarmed
+    );
+    server
+        .dispatch(ClientRequest::GoalResume {
+            thread_id: sched_tid.clone(),
+            goal: GoalRef {
+                id: configured_sched.goal.id.clone(),
+                revision: configured_sched.goal.revision,
+            },
+        })
+        .unwrap();
+
+    // 2) Configure an EventWatch goal ("email", filter = "urgent|quote") and arm it
+    let created_watch = expect_goal(
+        server
+            .dispatch(ClientRequest::GoalCreate {
+                thread_id: watch_tid.clone(),
+                objective: "Draft reply for urgent quote emails".into(),
+                max_goal_rounds: 10,
+            })
+            .unwrap(),
+    );
+    let configured_watch = expect_goal(
+        server
+            .dispatch(ClientRequest::GoalConfigureWake {
+                thread_id: watch_tid.clone(),
+                goal: GoalRef {
+                    id: created_watch.goal.id,
+                    revision: created_watch.goal.revision,
+                },
+                wake_policy: wcx_protocol::GoalWakePolicy::EventWatch {
+                    source: "email".into(),
+                    filter: Some("urgent|quote".into()),
+                },
+                max_rounds_per_day: Some(2),
+            })
+            .unwrap(),
+    );
+    server
+        .dispatch(ClientRequest::GoalResume {
+            thread_id: watch_tid.clone(),
+            goal: GoalRef {
+                id: configured_watch.goal.id.clone(),
+                revision: configured_watch.goal.revision,
+            },
+        })
+        .unwrap();
+
+    // At 2026-12-23 09:15 UTC (morning), schedule goal wakes once
+    let due = crate::plan_due_background_wakes(&server, wed_0915_utc, |_| false).unwrap();
+    assert_eq!(due.len(), 1);
+    assert_eq!(due[0].thread_id, sched_tid);
+
+    // Reserve & complete the scheduled round
+    let reserved = GoalRoundDriver::new(&server)
+        .reserve_triggered(
+            &due[0].thread_id,
+            TurnId::new("sched-turn-1").unwrap(),
+            &due[0].event,
+            || Ok(()),
+        )
+        .unwrap();
+    let TriggeredGoalDriveOutcome::Drive(GoalRoundDriveOutcome::Reserved { turn_id, .. }) =
+        reserved
+    else {
+        panic!("expected reserved schedule round");
+    };
+    server
+        .dispatch(ClientRequest::TurnComplete {
+            thread_id: sched_tid.clone(),
+            turn_id,
+            status: TurnStatus::Completed,
+            error: None,
+            usage: Default::default(),
+        })
+        .unwrap();
+
+    // Next daemon tick 5 minutes later in same morning window is suppressed (0 due wakes)
+    let due_again =
+        crate::plan_due_background_wakes(&server, wed_0915_utc + 5 * 60_000, |_| false).unwrap();
+    assert!(due_again.is_empty());
+
+    // Drop two JSON trigger files into .wcx/triggers/ (first non-matching newsletter, second matching quote)
+    std::fs::write(
+        triggers_dir.join("01-newsletter.json"),
+        r#"{"source":"email","summary":"Weekly promo newsletter"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        triggers_dir.join("02-quote.json"),
+        r#"{"source":"email","summary":"Urgent client Q4 quote request","eventDigest":"mail-q4-1"}"#,
+    )
+    .unwrap();
+
+    // While watch_tid is busy, dropbox files remain untouched on disk
+    let while_busy =
+        crate::plan_due_background_wakes(&server, wed_0915_utc + 6 * 60_000, |tid| {
+            tid == &watch_tid
+        })
+        .unwrap();
+    assert!(while_busy.is_empty());
+    assert!(triggers_dir.join("01-newsletter.json").exists());
+
+    // Tick 1 when idle pops 01-newsletter.json and filters it out at zero LLM cost
+    let tick_newsletter =
+        crate::plan_due_background_wakes(&server, wed_0915_utc + 7 * 60_000, |_| false).unwrap();
+    assert!(tick_newsletter.is_empty());
+    assert!(!triggers_dir.join("01-newsletter.json").exists());
+    assert!(triggers_dir.join("02-quote.json").exists());
+
+    // Tick 2 pops 02-quote.json and admits watch_tid!
+    let tick_quote =
+        crate::plan_due_background_wakes(&server, wed_0915_utc + 8 * 60_000, |_| false).unwrap();
+    assert_eq!(tick_quote.len(), 1);
+    assert_eq!(tick_quote[0].thread_id, watch_tid);
+    assert_eq!(tick_quote[0].event.event_digest, "mail-q4-1");
+    assert!(!triggers_dir.join("02-quote.json").exists());
+
+    let _ = std::fs::remove_dir_all(ws);
 }
