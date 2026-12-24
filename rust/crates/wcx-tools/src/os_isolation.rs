@@ -435,15 +435,17 @@ fn spawn_isolated(
     let temp = container.temp_dir().display().to_string();
     env.insert("TEMP".into(), temp.clone());
     env.insert("TMP".into(), temp);
+    env.insert("_WCX_CMD".into(), command.to_string());
     let comspec = env
         .get("COMSPEC")
         .cloned()
         .unwrap_or_else(|| r"C:\Windows\System32\cmd.exe".to_string());
-    let command_line = format!("cmd.exe /D /S /C \"chcp 65001>nul & {command}\"");
+    let command_line =
+        "cmd.exe /D /V:ON /S /C \"chcp 65001>nul & cmd.exe /D /S /C \"!_WCX_CMD!\"\"";
     let mut child = appcontainer::spawn(
         container,
         Path::new(&comspec),
-        &command_line,
+        command_line,
         cwd,
         &env,
         isolation.network,

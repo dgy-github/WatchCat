@@ -129,6 +129,7 @@ fn mail_poll_parses_folded_rfc5322_eml_json_and_atom_xml_incrementally() {
 #[test]
 fn calendar_poll_detects_new_rescheduled_and_cancelled_rfc5545_vevents() {
     let ws = crate::test_support::unique_temp_dir("wcx_conn_cal_poll");
+    fs::create_dir_all(&ws).unwrap();
     let ics_file = ws.join("schedule.ics");
     fs::write(
         &ics_file,
@@ -185,6 +186,7 @@ fn calendar_poll_detects_new_rescheduled_and_cancelled_rfc5545_vevents() {
     assert!(delta2.emitted_events[0]
         .summary
         .contains("cancelled: Customer Demo"));
+    let _ = fs::remove_dir_all(&ws);
 }
 
 #[tokio::test]

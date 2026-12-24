@@ -120,6 +120,8 @@ impl Drop for AppContainer {
 impl AppContainer {
     /// Create the profile `name`, or look it up when it already exists.
     pub fn open(name: &str) -> io::Result<Self> {
+        static OPEN_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = OPEN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let wname = wide(name);
         let mut sid: PSID = null_mut();
         // Several processes (CLI + GUI) or threads may create the profile at
@@ -157,7 +159,20 @@ impl AppContainer {
             sid,
             temp_dir: PathBuf::new(),
         };
-        container.temp_dir = container.folder()?.join("Temp");
+        let mut folder_attempt = 0;
+        let folder = loop {
+            match container.folder() {
+                Ok(path) => break path,
+                Err(err) => {
+                    folder_attempt += 1;
+                    if folder_attempt >= 10 {
+                        return Err(err);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(50 * folder_attempt));
+                }
+            }
+        };
+        container.temp_dir = folder.join("Temp");
         std::fs::create_dir_all(&container.temp_dir)?;
         Ok(container)
     }

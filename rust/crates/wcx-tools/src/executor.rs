@@ -301,6 +301,10 @@ pub(crate) fn command_with_env(
             .iter()
             .map(|(key, value)| (key.clone(), value.clone())),
     );
+    #[cfg(windows)]
+    {
+        env.insert("_WCX_CMD".into(), command.to_string());
+    }
     let mut command = base_command(command);
     command.current_dir(cwd).env_clear();
     for (key, value) in env {
@@ -318,12 +322,19 @@ pub(crate) fn command_with_env(
 fn base_command(command: &str) -> Command {
     #[cfg(windows)]
     {
+        let _ = command;
         let comspec = std::env::var("COMSPEC").unwrap_or_else(|_| "cmd.exe".to_string());
         let mut c = Command::new(comspec);
+        // `cmd.exe` caches its output code page at startup, so `chcp 65001`
+        // only applies to child processes spawned after it (not built-ins like
+        // `echo` in the same instance on CP437/en-US hosts). Passing the payload
+        // in `_WCX_CMD` with outer `/V:ON` delayed expansion avoids nested quote
+        // escaping while keeping delayed expansion disabled in the inner shell.
         c.arg("/D")
+            .arg("/V:ON")
             .arg("/S")
             .arg("/C")
-            .raw_arg(format!("\"chcp 65001>nul & {command}\""));
+            .raw_arg("\"chcp 65001>nul & cmd.exe /D /S /C \"!_WCX_CMD!\"\"");
         c
     }
     #[cfg(not(windows))]
