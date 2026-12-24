@@ -435,13 +435,18 @@ fn spawn_isolated(
     let temp = container.temp_dir().display().to_string();
     env.insert("TEMP".into(), temp.clone());
     env.insert("TMP".into(), temp);
+    static CP_LOG_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let cp_seq = CP_LOG_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let cp_log = container
+        .temp_dir()
+        .join(format!(".wcx_cp_{}_{}.tmp", std::process::id(), cp_seq));
+    env.insert("_WCX_CP_LOG".into(), cp_log.display().to_string());
     env.insert("_WCX_CMD".into(), command.to_string());
     let comspec = env
         .get("COMSPEC")
         .cloned()
         .unwrap_or_else(|| r"C:\Windows\System32\cmd.exe".to_string());
-    let command_line =
-        "cmd.exe /D /V:ON /S /C \"chcp 65001>nul & cmd.exe /D /S /C \"!_WCX_CMD!\"\"";
+    let command_line = "cmd.exe /D /V:ON /S /C \"\"%SYSTEMROOT%\\System32\\chcp.com\" 65001>\"%_WCX_CP_LOG%\" & \"%SYSTEMROOT%\\System32\\cmd.exe\" /D /S /C \"!_WCX_CMD!\"\"";
     let mut child = appcontainer::spawn(
         container,
         Path::new(&comspec),
