@@ -19,23 +19,28 @@ use wcx_app_server::{
     plan_due_background_wakes, AppServer, GoalRoundDriveOutcome, GoalRoundDriver,
     TriggeredGoalDriveOutcome,
 };
-use wcx_config::{load_config, Config, Overrides};
+use wcx_config::{load_config, AgentMailConfig, Config, Overrides};
 use wcx_core::{
-    discover_codex_hooks, discover_skills, load_workspace_instructions, new_session_id,
-    poll_workspace_connectors, AgentLoop, ApprovalDecision, ApprovalHandler, ApprovalRequest,
-    ConfiguredHarnessRuntime, ContextServiceDescriptor, FeedTransport, Genome, GoalToolService,
-    MemoryStore, Provider, RuntimeContextSources, RuntimeHostBindings, Session, SessionGrants,
-    UserQuestionHandler, UserQuestionRequest,
+    admit_inbound_mail, build_digest_mail_report, discover_codex_hooks, discover_skills,
+    list_pending_inbox_draft_summaries, load_agent_mail_state, load_workspace_instructions,
+    new_session_id, poll_workspace_connectors, resolve_inbox_draft_from_mail,
+    save_agent_mail_state, ActionReceipt, AgentLoop, ApprovalDecision, ApprovalHandler,
+    ApprovalRequest, ConfiguredHarnessRuntime, ContextServiceDescriptor, FeedTransport, Genome,
+    GoalToolService, MailAdmissionOutcome, MailCommandKind, MailEgressTransport,
+    MailIngressTransport, MailRejectReason, MemoryStore, OutboundMailReport, Provider,
+    RuntimeContextSources, RuntimeHostBindings, Session, SessionGrants, UserQuestionHandler,
+    UserQuestionRequest,
 };
 use wcx_protocol::{
-    ClientRequest, GoalActivation, GoalBlockReason, GoalPhase, GoalRef, GoalView, GoalWakePolicy,
-    ItemId, ResponsePayload, ThreadId, ThreadItem, TurnId, TurnStatus,
+    ClientRequest, ExecutionMode, GoalActivation, GoalBlockReason, GoalPhase, GoalRef, GoalView,
+    GoalWakePolicy, ItemId, ResponsePayload, ThreadId, ThreadItem, TurnId, TurnStatus,
     TurnUsage as ProtocolTurnUsage,
 };
 use wcx_thread_store::{default_thread_store_path, JsonThreadStore};
 
 use crate::args::Args;
 use crate::cli_app::attach_mcp;
+use crate::mail_transport::RustlsImapSmtpTransport;
 use crate::runtime_support::runtime_profile_for_args;
 use crate::{PLAN_MODE_NOTE, SYSTEM_PROMPT};
 
@@ -226,6 +231,13 @@ pub(crate) struct DaemonCycleReport {
     pub executed_wakes: Vec<DaemonWakeOutcome>,
     pub suppressed_wakes: usize,
     pub failed_wakes: usize,
+    pub mail_polled: usize,
+    pub mail_admitted: usize,
+    pub mail_rejected_security: usize,
+    pub mail_commands_executed: usize,
+    pub mail_drafts_resolved: usize,
+    pub mail_reports_sent: usize,
+    pub mail_errors: Vec<String>,
 }
 
 pub(crate) async fn run_daemon(args: &Args, base_cfg: &Config) -> i32 {
@@ -254,13 +266,22 @@ pub(crate) async fn run_daemon(args: &Args, base_cfg: &Config) -> i32 {
         None => fallback_workspace,
     };
 
+    let mail_transport = base_cfg
+        .agent_mail
+        .enabled
+        .then(|| RustlsImapSmtpTransport::new(base_cfg.agent_mail.clone()));
+    let mail_io = mail_transport
+        .as_ref()
+        .map(|t| (&base_cfg.agent_mail, t as &dyn MailIngressTransport, t as &dyn MailEgressTransport));
+
     if args.daemon_once {
-        match run_daemon_cycle(
+        match run_daemon_cycle_with_mail(
             &app_server,
             args,
             workspace_filter.as_deref(),
             extra_workspace.as_deref(),
             &CliReqwestFeedTransport,
+            mail_io,
             daemon_now_millis(),
             None,
         )
@@ -303,12 +324,13 @@ pub(crate) async fn run_daemon(args: &Args, base_cfg: &Config) -> i32 {
         loop {
             ticker.tick().await;
             let now_ms = daemon_now_millis();
-            match run_daemon_cycle(
+            match run_daemon_cycle_with_mail(
                 &app_server,
                 args,
                 workspace_filter.as_deref(),
                 extra_workspace.as_deref(),
                 &CliReqwestFeedTransport,
+                mail_io,
                 now_ms,
                 None,
             )
@@ -320,7 +342,11 @@ pub(crate) async fn run_daemon(args: &Args, base_cfg: &Config) -> i32 {
                         || report.emitted_connector_events > 0
                         || !report.connector_errors.is_empty()
                         || report.planned_wakes > 0
-                        || report.failed_wakes > 0;
+                        || report.failed_wakes > 0
+                        || report.mail_admitted > 0
+                        || report.mail_rejected_security > 0
+                        || report.mail_reports_sent > 0
+                        || !report.mail_errors.is_empty();
                     if has_activity {
                         eprintln!("{}", format_daemon_cycle_report(&report));
                     }
@@ -347,6 +373,31 @@ pub(crate) async fn run_daemon_cycle(
     workspace_filter: Option<&Path>,
     extra_connector_workspace: Option<&Path>,
     transport: &dyn FeedTransport,
+    now_ms: i64,
+    provider_override: Option<ProviderFactoryOverride<'_>>,
+) -> Result<DaemonCycleReport, String> {
+    run_daemon_cycle_with_mail(
+        app_server,
+        args,
+        workspace_filter,
+        extra_connector_workspace,
+        transport,
+        None,
+        now_ms,
+        provider_override,
+    )
+    .await
+}
+
+/// Same as [`run_daemon_cycle`] with optional Agent Mail IMAP/SMTP remote control loop.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_daemon_cycle_with_mail(
+    app_server: &Arc<AppServer<JsonThreadStore>>,
+    args: &Args,
+    workspace_filter: Option<&Path>,
+    extra_connector_workspace: Option<&Path>,
+    transport: &dyn FeedTransport,
+    mail_io: Option<(&AgentMailConfig, &dyn MailIngressTransport, &dyn MailEgressTransport)>,
     now_ms: i64,
     provider_override: Option<ProviderFactoryOverride<'_>>,
 ) -> Result<DaemonCycleReport, String> {
@@ -415,7 +466,430 @@ pub(crate) async fn run_daemon_cycle(
         execute_planned_wake(app_server, args, wake, &mut report, provider_override).await;
     }
 
+    if let Some((mail_cfg, ingress, egress)) = mail_io {
+        if mail_cfg.enabled {
+            let mail_workspace = workspace_filter
+                .or(extra_connector_workspace)
+                .or_else(|| workspaces.first().map(PathBuf::as_path))
+                .map(Path::to_path_buf);
+            if let Some(mail_ws) = mail_workspace {
+                process_agent_mail_cycle(
+                    app_server,
+                    args,
+                    &mail_ws,
+                    mail_cfg,
+                    ingress,
+                    egress,
+                    now_ms,
+                    &mut report,
+                    provider_override,
+                )
+                .await;
+            }
+        }
+    }
+
     Ok(report)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn process_agent_mail_cycle(
+    app_server: &Arc<AppServer<JsonThreadStore>>,
+    args: &Args,
+    mail_ws: &Path,
+    mail_cfg: &AgentMailConfig,
+    ingress: &dyn MailIngressTransport,
+    egress: &dyn MailEgressTransport,
+    now_ms: i64,
+    report: &mut DaemonCycleReport,
+    provider_override: Option<ProviderFactoryOverride<'_>>,
+) {
+    let mut state = load_agent_mail_state(mail_ws);
+    let interval_ms = i64::try_from(mail_cfg.poll_interval_secs.saturating_mul(1_000))
+        .unwrap_or(30_000);
+    let should_poll = args.daemon_once
+        || state.last_polled_ms == 0
+        || now_ms.saturating_sub(state.last_polled_ms) >= interval_ms;
+
+    if should_poll {
+        match ingress.fetch_since_uid(state.last_uid) {
+            Ok(mut messages) => {
+                messages.sort_by_key(|m| m.uid);
+                state.last_polled_ms = now_ms;
+                state.last_error = None;
+                report.mail_polled = messages.len();
+
+                let feedback_mode = load_config(Overrides {
+                    workspace: Some(mail_ws.to_path_buf()),
+                    ..Default::default()
+                })
+                .map(|c| c.feedback_memory)
+                .unwrap_or_else(|_| "shadow".to_string());
+
+                for msg in messages {
+                    let admission = admit_inbound_mail(mail_cfg, &state, &msg);
+                    if msg.uid > state.last_uid {
+                        state.last_uid = msg.uid;
+                    }
+                    match admission {
+                        MailAdmissionOutcome::Rejected { reason, .. } => {
+                            if matches!(
+                                reason,
+                                MailRejectReason::SenderNotAllowed | MailRejectReason::AuthFailed
+                            ) {
+                                report.mail_rejected_security += 1;
+                            }
+                            let _ = save_agent_mail_state(mail_ws, &state);
+                        }
+                        MailAdmissionOutcome::Admitted { sender, command } => {
+                            state.record_seen_message(&msg.message_id);
+                            let _ = save_agent_mail_state(mail_ws, &state);
+                            report.mail_admitted += 1;
+
+                            let mut refs = msg.references.clone();
+                            if !refs.iter().any(|r| r == &msg.message_id) {
+                                refs.push(msg.message_id.clone());
+                            }
+
+                            match command {
+                                MailCommandKind::DraftDecision { draft_id, decision } => {
+                                    match resolve_inbox_draft_from_mail(
+                                        mail_ws,
+                                        &feedback_mode,
+                                        &draft_id,
+                                        decision,
+                                    ) {
+                                        Ok(res) => {
+                                            report.mail_drafts_resolved += 1;
+                                            let reply = OutboundMailReport {
+                                                to: sender,
+                                                subject: if msg.subject.trim().is_empty() {
+                                                    format!("WatchCat 草稿已处理 [WCX-DRAFT:{draft_id}]")
+                                                } else {
+                                                    format!("Re: {}", msg.subject.trim())
+                                                },
+                                                body_markdown: res.summary,
+                                                in_reply_to: Some(msg.message_id.clone()),
+                                                references: refs,
+                                                draft_id_tag: Some(res.draft_id),
+                                                attachments: Vec::new(),
+                                            };
+                                            match egress.send_report(&reply) {
+                                                Ok(_) => report.mail_reports_sent += 1,
+                                                Err(err) => report
+                                                    .mail_errors
+                                                    .push(format!("draft reply send failed: {err}")),
+                                            }
+                                        }
+                                        Err(err) => {
+                                            report
+                                                .mail_errors
+                                                .push(format!("draft resolve failed ({draft_id}): {err}"));
+                                            let err_reply = OutboundMailReport {
+                                                to: sender,
+                                                subject: format!("WatchCat 草稿处理失败 [WCX-DRAFT:{draft_id}]"),
+                                                body_markdown: format!("处理草稿 {draft_id} 失败：{err}"),
+                                                in_reply_to: Some(msg.message_id.clone()),
+                                                references: refs,
+                                                draft_id_tag: Some(draft_id),
+                                                attachments: Vec::new(),
+                                            };
+                                            if egress.send_report(&err_reply).is_ok() {
+                                                report.mail_reports_sent += 1;
+                                            }
+                                        }
+                                    }
+                                }
+                                MailCommandKind::NewTask {
+                                    objective,
+                                    workspace_hint,
+                                } => {
+                                    let target_ws = workspace_hint
+                                        .as_deref()
+                                        .map(PathBuf::from)
+                                        .filter(|p| p.is_dir())
+                                        .unwrap_or_else(|| mail_ws.to_path_buf());
+                                    execute_mail_task(
+                                        app_server,
+                                        args,
+                                        &target_ws,
+                                        None,
+                                        &objective,
+                                        &sender,
+                                        &msg.subject,
+                                        &msg.message_id,
+                                        refs,
+                                        egress,
+                                        &mut state,
+                                        report,
+                                        provider_override,
+                                    )
+                                    .await;
+                                }
+                                MailCommandKind::ReplyToThread {
+                                    thread_id,
+                                    instruction,
+                                } => {
+                                    execute_mail_task(
+                                        app_server,
+                                        args,
+                                        mail_ws,
+                                        Some(&thread_id),
+                                        &instruction,
+                                        &sender,
+                                        &msg.subject,
+                                        &msg.message_id,
+                                        refs,
+                                        egress,
+                                        &mut state,
+                                        report,
+                                        provider_override,
+                                    )
+                                    .await;
+                                }
+                            }
+                            let _ = save_agent_mail_state(mail_ws, &state);
+                        }
+                    }
+                }
+                let _ = save_agent_mail_state(mail_ws, &state);
+            }
+            Err(err) => {
+                state.last_polled_ms = now_ms;
+                state.last_error = Some(err.clone());
+                report.mail_errors.push(format!("mail fetch failed: {err}"));
+                let _ = save_agent_mail_state(mail_ws, &state);
+            }
+        }
+    }
+
+    // L0 scheduled digest email when due and there is activity or pending drafts.
+    let pending = list_pending_inbox_draft_summaries(mail_ws);
+    let wake_summaries: Vec<String> = report
+        .executed_wakes
+        .iter()
+        .map(|w| {
+            format!(
+                "[{}] {}（状态：{}，草稿 {} 份）",
+                w.trigger_source, w.event_digest, w.stop_reason, w.staged_drafts
+            )
+        })
+        .collect();
+    if let Some((digest_key, digest_report)) =
+        build_digest_mail_report(mail_cfg, &state, now_ms, &pending, &wake_summaries)
+    {
+        match egress.send_report(&digest_report) {
+            Ok(out_msg_id) => {
+                state.last_digest_digest = Some(digest_key);
+                if let Some(tag) = digest_report.draft_id_tag.as_deref() {
+                    state.bind_draft(&out_msg_id, tag);
+                }
+                report.mail_reports_sent += 1;
+                let _ = save_agent_mail_state(mail_ws, &state);
+            }
+            Err(err) => {
+                report.mail_errors.push(format!("digest send failed: {err}"));
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_mail_task(
+    app_server: &Arc<AppServer<JsonThreadStore>>,
+    args: &Args,
+    workspace: &Path,
+    existing_thread: Option<&str>,
+    prompt: &str,
+    reply_to: &str,
+    origin_subject: &str,
+    in_reply_to: &str,
+    references: Vec<String>,
+    egress: &dyn MailEgressTransport,
+    state: &mut wcx_core::AgentMailState,
+    report: &mut DaemonCycleReport,
+    provider_override: Option<ProviderFactoryOverride<'_>>,
+) {
+    let thread_id = existing_thread
+        .and_then(|raw| ThreadId::new(raw.to_string()).ok())
+        .filter(|tid| {
+            app_server
+                .dispatch(ClientRequest::ThreadRead {
+                    thread_id: tid.clone(),
+                })
+                .is_ok()
+        });
+    let thread_id = match thread_id {
+        Some(tid) => tid,
+        None => {
+            let Ok(tid) = ThreadId::new(format!("mail-{}", new_session_id())) else {
+                report.mail_errors.push("failed to allocate mail thread id".into());
+                return;
+            };
+            let title: String = origin_subject.trim().chars().take(60).collect();
+            if let Err(err) = app_server.dispatch(ClientRequest::ThreadCreate {
+                thread_id: Some(tid.clone()),
+                workspace: workspace.to_string_lossy().to_string(),
+                title: if title.is_empty() {
+                    "Agent Mail Task".to_string()
+                } else {
+                    title
+                },
+                harness_profile: "full".to_string(),
+            }) {
+                report
+                    .mail_errors
+                    .push(format!("failed to create mail thread: {err}"));
+                return;
+            }
+            tid
+        }
+    };
+
+    let Ok(turn_id) = TurnId::new(format!("mail-turn-{}", new_session_id())) else {
+        report.mail_errors.push("failed to allocate mail turn id".into());
+        return;
+    };
+    if let Err(err) = app_server.dispatch(ClientRequest::TurnStart {
+        thread_id: thread_id.clone(),
+        turn_id: turn_id.clone(),
+        execution_mode: ExecutionMode::Agent,
+    }) {
+        report
+            .mail_errors
+            .push(format!("failed to start mail turn: {err}"));
+        return;
+    }
+    if let Ok(item_id) = ItemId::new(format!("user-{}", new_session_id())) {
+        let _ = app_server.dispatch(ClientRequest::ItemAppend {
+            thread_id: thread_id.clone(),
+            turn_id: turn_id.clone(),
+            item: ThreadItem::UserMessage {
+                id: item_id,
+                text: prompt.to_string(),
+            },
+        });
+    }
+
+    let harness_profile = read_thread_harness_profile(app_server.as_ref(), &thread_id);
+    let seed_messages = read_goal_seed_messages(app_server.as_ref(), &thread_id, &turn_id);
+    let (mut agent, cfg) = match build_daemon_agent(
+        args,
+        workspace,
+        &thread_id,
+        &harness_profile,
+        seed_messages,
+        app_server.clone(),
+        provider_override,
+    )
+    .await
+    {
+        Ok(built) => built,
+        Err(err) => {
+            let _ = app_server.dispatch(ClientRequest::TurnComplete {
+                thread_id: thread_id.clone(),
+                turn_id,
+                status: TurnStatus::Failed,
+                error: Some(err.clone()),
+                usage: Default::default(),
+            });
+            report
+                .mail_errors
+                .push(format!("failed to build agent for mail task: {err}"));
+            return;
+        }
+    };
+
+    let result = agent.run_turn(json!(prompt), None).await;
+    let staged_draft_ids: Vec<String> = agent
+        .tools
+        .ctx
+        .staged_receipts
+        .borrow()
+        .iter()
+        .filter_map(|receipt| match receipt {
+            ActionReceipt::DraftStaged { draft_id, .. } => Some(draft_id.clone()),
+            _ => None,
+        })
+        .collect();
+    let estimated_cost = agent.estimated_cost(&result);
+    let turn_status = if result.stop_reason == "completed" {
+        TurnStatus::Completed
+    } else {
+        TurnStatus::Failed
+    };
+
+    if let Ok(item_id) = ItemId::new(format!("assistant-{}", new_session_id())) {
+        let _ = app_server.dispatch(ClientRequest::ItemAppend {
+            thread_id: thread_id.clone(),
+            turn_id: turn_id.clone(),
+            item: ThreadItem::AssistantMessage {
+                id: item_id,
+                text: result.final_text.clone(),
+                model: Some(cfg.model.clone()),
+                confirmed_model: None,
+            },
+        });
+    }
+    let _ = app_server.dispatch(ClientRequest::ThreadModelContextReplace {
+        thread_id: thread_id.clone(),
+        messages: agent.session.full_messages(),
+    });
+    let _ = app_server.dispatch(ClientRequest::TurnComplete {
+        thread_id: thread_id.clone(),
+        turn_id,
+        status: turn_status,
+        error: (result.stop_reason != "completed").then(|| result.stop_reason.clone()),
+        usage: ProtocolTurnUsage {
+            tokens: result.usage,
+            estimated_cost: estimated_cost.as_ref().map(|(_, cost)| *cost),
+            currency: estimated_cost.map(|(currency, _)| currency),
+        },
+    });
+    report.mail_commands_executed += 1;
+
+    let first_draft_id = staged_draft_ids.first().cloned();
+    let mut body_lines = vec![result.final_text.trim().to_string()];
+    if !staged_draft_ids.is_empty() {
+        body_lines.push(String::new());
+        body_lines.push("---".to_string());
+        body_lines.push(format!(
+            "已暂存 {} 份待确认草稿：{}。直接回复本邮件“同意”或“忽略 [原因]”即可结算。",
+            staged_draft_ids.len(),
+            staged_draft_ids.join(", ")
+        ));
+    }
+
+    let reply_subject = if origin_subject.trim().is_empty() {
+        "Re: WatchCat 任务完成".to_string()
+    } else if origin_subject.trim().to_ascii_lowercase().starts_with("re:") {
+        origin_subject.trim().to_string()
+    } else {
+        format!("Re: {}", origin_subject.trim())
+    };
+    let outbound = OutboundMailReport {
+        to: reply_to.to_string(),
+        subject: reply_subject,
+        body_markdown: body_lines.join("\n"),
+        in_reply_to: Some(in_reply_to.to_string()),
+        references,
+        draft_id_tag: first_draft_id.clone(),
+        attachments: Vec::new(),
+    };
+    match egress.send_report(&outbound) {
+        Ok(out_msg_id) => {
+            report.mail_reports_sent += 1;
+            state.bind_thread(&out_msg_id, thread_id.as_str());
+            if let Some(did) = first_draft_id {
+                state.bind_draft(&out_msg_id, &did);
+            }
+        }
+        Err(err) => {
+            report
+                .mail_errors
+                .push(format!("mail report send failed: {err}"));
+        }
+    }
 }
 
 fn sync_and_arm_background_goals(
@@ -945,7 +1419,7 @@ fn daemon_now_millis() -> i64 {
 
 pub(crate) fn format_daemon_cycle_report(report: &DaemonCycleReport) -> String {
     let mut lines = vec![format!(
-        "[wcx-daemon] eligible_goals={} newly_armed={} connectors_polled={}/{} events_emitted={} wakes_planned={} wakes_executed={} suppressed={} failed={}",
+        "[wcx-daemon] eligible_goals={} newly_armed={} connectors_polled={}/{} events_emitted={} wakes_planned={} wakes_executed={} suppressed={} failed={} mail(polled={},admitted={},blocked={},exec={},drafts={},sent={})",
         report.eligible_goals,
         report.newly_armed_goals,
         report.polled_connectors,
@@ -955,9 +1429,18 @@ pub(crate) fn format_daemon_cycle_report(report: &DaemonCycleReport) -> String {
         report.executed_wakes.len(),
         report.suppressed_wakes,
         report.failed_wakes,
+        report.mail_polled,
+        report.mail_admitted,
+        report.mail_rejected_security,
+        report.mail_commands_executed,
+        report.mail_drafts_resolved,
+        report.mail_reports_sent,
     )];
     for err in &report.connector_errors {
         lines.push(format!("  connector_error: {err}"));
+    }
+    for err in &report.mail_errors {
+        lines.push(format!("  mail_error: {err}"));
     }
     for wake in &report.executed_wakes {
         lines.push(format!(

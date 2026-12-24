@@ -65,6 +65,109 @@ pub struct HookConfig {
     pub timeout_s: i64,
 }
 
+/// Valid presets for `[agent_mail]` remote IMAP/SMTP transport.
+pub const VALID_AGENT_MAIL_PRESETS: &[&str] = &["qq", "163", "gmail", "custom"];
+
+/// Remote Agent Mail configuration (`[agent_mail]` in `~/.watchcat/config.toml`).
+///
+/// The authorization code / password is NEVER stored in config; only the name
+/// of the environment variable (`password_env`) is persisted.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct AgentMailConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_agent_mail_preset")]
+    pub preset: String,
+    #[serde(default = "default_agent_mail_imap_host")]
+    pub imap_host: String,
+    #[serde(default = "default_agent_mail_imap_port")]
+    pub imap_port: u16,
+    #[serde(default = "default_agent_mail_smtp_host")]
+    pub smtp_host: String,
+    #[serde(default = "default_agent_mail_smtp_port")]
+    pub smtp_port: u16,
+    #[serde(default)]
+    pub username: String,
+    #[serde(default = "default_agent_mail_password_env")]
+    pub password_env: String,
+    #[serde(default)]
+    pub allowed_senders: Vec<String>,
+    #[serde(default = "default_true")]
+    pub require_spf_dkim: bool,
+    #[serde(default = "default_agent_mail_poll_secs")]
+    pub poll_interval_secs: u64,
+    #[serde(default = "default_agent_mail_digest_schedule")]
+    pub digest_schedule: String,
+    #[serde(default = "default_agent_mail_max_attachment_mb")]
+    pub max_attachment_mb: u32,
+    #[serde(default)]
+    pub allow_third_party_send: bool,
+}
+
+fn default_agent_mail_preset() -> String {
+    "qq".to_string()
+}
+fn default_agent_mail_imap_host() -> String {
+    "imap.qq.com".to_string()
+}
+fn default_agent_mail_imap_port() -> u16 {
+    993
+}
+fn default_agent_mail_smtp_host() -> String {
+    "smtp.qq.com".to_string()
+}
+fn default_agent_mail_smtp_port() -> u16 {
+    465
+}
+fn default_agent_mail_password_env() -> String {
+    "WCX_MAIL_PASS".to_string()
+}
+fn default_true() -> bool {
+    true
+}
+fn default_agent_mail_poll_secs() -> u64 {
+    30
+}
+fn default_agent_mail_digest_schedule() -> String {
+    "workday_morning".to_string()
+}
+fn default_agent_mail_max_attachment_mb() -> u32 {
+    10
+}
+
+impl Default for AgentMailConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            preset: default_agent_mail_preset(),
+            imap_host: default_agent_mail_imap_host(),
+            imap_port: default_agent_mail_imap_port(),
+            smtp_host: default_agent_mail_smtp_host(),
+            smtp_port: default_agent_mail_smtp_port(),
+            username: String::new(),
+            password_env: default_agent_mail_password_env(),
+            allowed_senders: Vec::new(),
+            require_spf_dkim: true,
+            poll_interval_secs: default_agent_mail_poll_secs(),
+            digest_schedule: default_agent_mail_digest_schedule(),
+            max_attachment_mb: default_agent_mail_max_attachment_mb(),
+            allow_third_party_send: false,
+        }
+    }
+}
+
+impl AgentMailConfig {
+    /// Return default `(imap_host, imap_port, smtp_host, smtp_port)` for known presets.
+    pub fn preset_endpoints(preset: &str) -> Option<(&'static str, u16, &'static str, u16)> {
+        match preset.trim().to_ascii_lowercase().as_str() {
+            "qq" => Some(("imap.qq.com", 993, "smtp.qq.com", 465)),
+            "163" => Some(("imap.163.com", 993, "smtp.163.com", 465)),
+            "gmail" => Some(("imap.gmail.com", 993, "smtp.gmail.com", 465)),
+            _ => None,
+        }
+    }
+}
+
 /// Resolved runtime configuration — mirrors the Python `Config` dataclass.
 ///
 /// The API key is never logged or printed; use [`Config::redacted`] for
@@ -143,6 +246,8 @@ pub struct Config {
     pub jev_mode: String,
     /// OS-level sandbox for shell commands (`"off" | "enforce"`, default off).
     pub os_sandbox: String,
+    /// Remote Agent Mail (IMAP/SMTP) configuration (`[agent_mail]`).
+    pub agent_mail: AgentMailConfig,
     pub hooks: Vec<HookConfig>,
     /// MCP servers loaded from `~/.watchcat/mcp.toml`.
     pub mcp_servers: Vec<McpServerConfig>,
@@ -199,6 +304,7 @@ impl Default for Config {
             feedback_routing: "shadow".to_string(),
             jev_mode: "off".to_string(),
             os_sandbox: "off".to_string(),
+            agent_mail: AgentMailConfig::default(),
             hooks: vec![],
             mcp_servers: vec![],
         }
@@ -262,6 +368,55 @@ impl Config {
                 "Invalid os_sandbox {:?}; expected one of {:?}.",
                 self.os_sandbox, VALID_OS_SANDBOX_MODES
             )));
+        }
+        if !VALID_AGENT_MAIL_PRESETS.contains(&self.agent_mail.preset.as_str()) {
+            return Err(ConfigError(format!(
+                "Invalid agent_mail.preset {:?}; expected one of {:?}.",
+                self.agent_mail.preset, VALID_AGENT_MAIL_PRESETS
+            )));
+        }
+        if self.agent_mail.enabled {
+            if self.agent_mail.imap_host.trim().is_empty() || self.agent_mail.imap_port == 0 {
+                return Err(ConfigError(
+                    "Invalid agent_mail IMAP endpoint: imap_host must be non-empty and imap_port > 0."
+                        .to_string(),
+                ));
+            }
+            if self.agent_mail.smtp_host.trim().is_empty() || self.agent_mail.smtp_port == 0 {
+                return Err(ConfigError(
+                    "Invalid agent_mail SMTP endpoint: smtp_host must be non-empty and smtp_port > 0."
+                        .to_string(),
+                ));
+            }
+            if self.agent_mail.username.trim().is_empty() {
+                return Err(ConfigError(
+                    "Invalid agent_mail.username: must not be empty when agent_mail.enabled = true."
+                        .to_string(),
+                ));
+            }
+            if self.agent_mail.password_env.trim().is_empty() {
+                return Err(ConfigError(
+                    "Invalid agent_mail.password_env: must not be empty when agent_mail.enabled = true."
+                        .to_string(),
+                ));
+            }
+            if self.agent_mail.poll_interval_secs < 5 {
+                return Err(ConfigError(format!(
+                    "Invalid agent_mail.poll_interval_secs {}; expected >= 5.",
+                    self.agent_mail.poll_interval_secs
+                )));
+            }
+            let has_sender = self
+                .agent_mail
+                .allowed_senders
+                .iter()
+                .any(|s| !s.trim().is_empty());
+            if !has_sender {
+                return Err(ConfigError(
+                    "Invalid agent_mail.allowed_senders: at least one allowed sender is required when agent_mail.enabled = true."
+                        .to_string(),
+                ));
+            }
         }
         if !(1..=128).contains(&self.max_parallel_tool_calls) {
             return Err(ConfigError(format!(
@@ -348,6 +503,18 @@ impl Config {
         m.insert(
             "context_edit_max_tool_result_chars",
             self.context_edit_max_tool_result_chars.to_string(),
+        );
+        m.insert(
+            "agent_mail_enabled",
+            self.agent_mail.enabled.to_string(),
+        );
+        m.insert(
+            "agent_mail_username",
+            if self.agent_mail.username.is_empty() {
+                "(unset)".to_string()
+            } else {
+                self.agent_mail.username.clone()
+            },
         );
         m.insert("hooks", self.hooks.len().to_string());
         m

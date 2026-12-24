@@ -22,10 +22,10 @@ pub mod writer;
 pub(crate) mod test_support;
 
 pub use config::{
-    derive_permission_mode, permission_mode_to_knobs, Config, ConfigError, HookConfig,
-    McpServerConfig, VALID_APPROVAL_POLICIES, VALID_FEEDBACK_MODES, VALID_HOOK_EVENTS,
-    VALID_JEV_MODES, VALID_OS_SANDBOX_MODES, VALID_PERMISSION_MODES, VALID_PRICE_CURRENCIES,
-    VALID_SANDBOX_MODES,
+    derive_permission_mode, permission_mode_to_knobs, AgentMailConfig, Config, ConfigError,
+    HookConfig, McpServerConfig, VALID_AGENT_MAIL_PRESETS, VALID_APPROVAL_POLICIES,
+    VALID_FEEDBACK_MODES, VALID_HOOK_EVENTS, VALID_JEV_MODES, VALID_OS_SANDBOX_MODES,
+    VALID_PERMISSION_MODES, VALID_PRICE_CURRENCIES, VALID_SANDBOX_MODES,
 };
 pub use loader::{
     list_profiles, list_profiles_at, load_config, load_config_with_paths, load_mcp_servers,

@@ -113,6 +113,108 @@ fn selected_scalar(raw: &Table, key: &str) -> Option<String> {
     raw.get(key).and_then(to_string_val)
 }
 
+fn parse_agent_mail(raw: &Table, env: &HashMap<String, String>) -> crate::AgentMailConfig {
+    let mut cfg = crate::AgentMailConfig::default();
+    if let Some(table) = raw.get("agent_mail").and_then(|v| v.as_table()) {
+        if let Some(enabled) = table.get("enabled").and_then(|v| v.as_bool()) {
+            cfg.enabled = enabled;
+        }
+        if let Some(preset) = str_val(table, "preset") {
+            let normalized = preset.trim().to_ascii_lowercase();
+            if let Some((ih, ip, sh, sp)) = crate::AgentMailConfig::preset_endpoints(&normalized) {
+                cfg.imap_host = ih.to_string();
+                cfg.imap_port = ip;
+                cfg.smtp_host = sh.to_string();
+                cfg.smtp_port = sp;
+            }
+            cfg.preset = normalized;
+        }
+        if let Some(v) = str_val(table, "imap_host") {
+            cfg.imap_host = v;
+        }
+        if let Some(v) = table
+            .get("imap_port")
+            .and_then(|v| v.as_integer())
+            .and_then(|n| u16::try_from(n).ok())
+        {
+            cfg.imap_port = v;
+        }
+        if let Some(v) = str_val(table, "smtp_host") {
+            cfg.smtp_host = v;
+        }
+        if let Some(v) = table
+            .get("smtp_port")
+            .and_then(|v| v.as_integer())
+            .and_then(|n| u16::try_from(n).ok())
+        {
+            cfg.smtp_port = v;
+        }
+        if let Some(v) = str_val(table, "username") {
+            cfg.username = v.trim().to_string();
+        }
+        if let Some(v) = str_val(table, "password_env") {
+            cfg.password_env = v.trim().to_string();
+        }
+        if let Some(arr) = table.get("allowed_senders").and_then(|v| v.as_array()) {
+            cfg.allowed_senders = arr
+                .iter()
+                .filter_map(|item| item.as_str())
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .collect();
+        }
+        if let Some(v) = table.get("require_spf_dkim").and_then(|v| v.as_bool()) {
+            cfg.require_spf_dkim = v;
+        }
+        if let Some(v) = table
+            .get("poll_interval_secs")
+            .and_then(|v| v.as_integer())
+            .and_then(|n| u64::try_from(n).ok())
+        {
+            cfg.poll_interval_secs = v;
+        }
+        if let Some(v) = str_val(table, "digest_schedule") {
+            cfg.digest_schedule = v.trim().to_string();
+        }
+        if let Some(v) = table
+            .get("max_attachment_mb")
+            .and_then(|v| v.as_integer())
+            .and_then(|n| u32::try_from(n).ok())
+        {
+            cfg.max_attachment_mb = v;
+        }
+        if let Some(v) = table
+            .get("allow_third_party_send")
+            .and_then(|v| v.as_bool())
+        {
+            cfg.allow_third_party_send = v;
+        }
+    }
+    if let Some(v) = env.get("WCX_AGENT_MAIL_ENABLED").filter(|v| !v.is_empty()) {
+        cfg.enabled = as_bool(Some(v.as_str()), cfg.enabled);
+    }
+    if let Some(v) = env.get("WCX_AGENT_MAIL_USERNAME").filter(|v| !v.is_empty()) {
+        cfg.username = v.trim().to_string();
+    }
+    if let Some(v) = env
+        .get("WCX_AGENT_MAIL_PASSWORD_ENV")
+        .filter(|v| !v.is_empty())
+    {
+        cfg.password_env = v.trim().to_string();
+    }
+    if let Some(v) = env
+        .get("WCX_AGENT_MAIL_ALLOWED_SENDERS")
+        .filter(|v| !v.is_empty())
+    {
+        cfg.allowed_senders = v
+            .split(',')
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+    }
+    cfg
+}
+
 fn parse_hooks(raw: &Table) -> Vec<HookConfig> {
     raw.get("hooks")
         .and_then(|v| v.as_array())
@@ -647,6 +749,7 @@ pub(crate) fn load_config_impl(
             .get("os_sandbox")
             .map(|s| s.trim().to_lowercase())
             .unwrap_or_else(|| "off".into()),
+        agent_mail: parse_agent_mail(&nano_raw, env),
         hooks: parse_hooks(&nano_raw),
         mcp_servers: vec![],
     };

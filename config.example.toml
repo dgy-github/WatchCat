@@ -49,3 +49,22 @@ routing = "shadow"
 # matcher = "shell|apply_patch"
 # command = "echo checking %WCX_HOOK_TOOL%"
 # timeout_s = 10
+
+# Remote Agent Mail (QQ Mail / 163 / Gmail / custom IMAP+SMTP over TLS).
+# Store the mailbox authorization code in the environment variable named by
+# `password_env` (never paste real passwords/tokens into this file).
+# [agent_mail]
+# enabled = false
+# preset = "qq"                        # qq | 163 | gmail | custom
+# imap_host = "imap.qq.com"
+# imap_port = 993
+# smtp_host = "smtp.qq.com"
+# smtp_port = 465
+# username = "my-watchcat@qq.com"
+# password_env = "WCX_MAIL_PASS"
+# allowed_senders = ["owner@qq.com"]   # required when enabled = true
+# require_spf_dkim = true
+# poll_interval_secs = 30
+# digest_schedule = "workday_morning"
+# max_attachment_mb = 10
+# allow_third_party_send = false

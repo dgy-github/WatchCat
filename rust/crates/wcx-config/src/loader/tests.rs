@@ -721,3 +721,62 @@ fn list_profiles_returns_sorted_names() {
     let names = list_profiles_at(&nano);
     assert_eq!(names, vec!["a", "b"]);
 }
+
+#[test]
+fn agent_mail_defaults_disabled_and_validates_whitelist_and_presets() {
+    let default_cfg = Config::default();
+    assert!(!default_cfg.agent_mail.enabled);
+    assert_eq!(default_cfg.agent_mail.preset, "qq");
+    assert_eq!(default_cfg.agent_mail.imap_host, "imap.qq.com");
+    assert_eq!(default_cfg.agent_mail.smtp_host, "smtp.qq.com");
+    assert!(default_cfg.agent_mail.require_spf_dkim);
+    assert!(!default_cfg.agent_mail.allow_third_party_send);
+
+    let tmp = unique_temp_dir("wcx_config_test_agent_mail");
+    let nano = tmp.join("nano.toml");
+    write(
+        &nano,
+        r#"
+api_key = "sk-test"
+[agent_mail]
+enabled = true
+preset = "163"
+username = "watchcat@163.com"
+allowed_senders = []
+"#,
+    );
+    let paths = ConfigPaths {
+        deepseek: tmp.join("nope.toml"),
+        codex: tmp.join("nope-codex.toml"),
+        watchcat: nano,
+    };
+    let cfg = load_config_impl(
+        Overrides {
+            workspace: Some(tmp.clone()),
+            ..Default::default()
+        },
+        &paths,
+        &empty_env(),
+    )
+    .unwrap();
+    assert_eq!(cfg.agent_mail.imap_host, "imap.163.com");
+    assert_eq!(cfg.agent_mail.smtp_host, "smtp.163.com");
+    assert!(cfg.validate().is_err(), "enabled agent_mail without allowed_senders must fail");
+
+    let mut env = empty_env();
+    env.insert("WCX_AGENT_MAIL_ALLOWED_SENDERS".into(), "Owner@QQ.com, backup@163.com".into());
+    let cfg_ok = load_config_impl(
+        Overrides {
+            workspace: Some(tmp),
+            ..Default::default()
+        },
+        &paths,
+        &env,
+    )
+    .unwrap();
+    cfg_ok.validate().unwrap();
+    assert_eq!(
+        cfg_ok.agent_mail.allowed_senders,
+        vec!["owner@qq.com", "backup@163.com"]
+    );
+}

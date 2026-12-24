@@ -10,6 +10,7 @@
 //! * [`slash`] — REPL slash-command parsing.
 
 pub mod agent_loop;
+pub mod agent_mail;
 pub mod agent_state;
 pub mod checkpoint;
 pub mod context_retrieval;
@@ -78,6 +79,16 @@ pub use context_trace::{
 pub use custom_commands::{
     custom_command_prompt, expand_custom_command_template, list_custom_commands,
     parse_custom_command_query, resolve_custom_command, CustomCommandQuery, CustomCommandSummary,
+};
+pub use agent_mail::{
+    admit_inbound_mail, build_digest_mail_report, classify_mail_command, decode_quoted_printable,
+    decode_rfc2047_words, extract_email_address, format_rfc5322_outbound,
+    list_pending_inbox_draft_summaries, load_agent_mail_state, parse_raw_inbound_mail,
+    resolve_inbox_draft_from_mail, save_agent_mail_state, strip_quoted_reply,
+    validate_outbound_report, AgentMailState, DraftDecision, InboundMailMessage,
+    MailAdmissionOutcome, MailAttachmentRef, MailCommandKind, MailDraftResolution,
+    MailEgressTransport, MailIngressTransport, MailRejectReason, OutboundMailReport,
+    PendingInboxSummary,
 };
 pub use editor_tool::StrReplaceEditorTool;
 pub use event_connectors::{
