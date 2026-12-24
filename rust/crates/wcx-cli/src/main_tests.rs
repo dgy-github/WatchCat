@@ -936,14 +936,12 @@ mod tests {
         let store_path = root.join("threads.json");
         let daemon_server =
             Arc::new(AppServer::new(Arc::new(JsonThreadStore::open(&store_path).unwrap()), || 1_798_017_300_000));
-        let daemon_args = parse_args(&[
-            "wcx".into(),
-            "--daemon".into(),
-            "--daemon-once".into(),
-            "--workspace".into(),
-            root.to_string_lossy().into_owned(),
-        ])
-        .unwrap();
+        let daemon_args = Args {
+            daemon: true,
+            daemon_once: true,
+            workspace: Some(root.clone()),
+            ..Default::default()
+        };
 
         let mail_cfg = AgentMailConfig {
             enabled: true,
@@ -1111,14 +1109,12 @@ mod tests {
         let store_path = root.join("threads.json");
         let daemon_server =
             Arc::new(AppServer::new(Arc::new(JsonThreadStore::open(&store_path).unwrap()), || 1_798_017_300_000));
-        let daemon_args = parse_args(&[
-            "wcx".into(),
-            "--daemon".into(),
-            "--daemon-once".into(),
-            "--workspace".into(),
-            ws_main.to_string_lossy().into_owned(),
-        ])
-        .unwrap();
+        let daemon_args = Args {
+            daemon: true,
+            daemon_once: true,
+            workspace: Some(ws_main.clone()),
+            ..Default::default()
+        };
         let mail_cfg = AgentMailConfig {
             enabled: true,
             preset: "qq".into(),
