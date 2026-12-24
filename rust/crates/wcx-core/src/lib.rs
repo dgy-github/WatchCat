@@ -36,6 +36,7 @@ pub mod model_provider;
 pub mod orchestrator;
 pub mod orchestrator_runner;
 pub mod outcome;
+pub mod personal_profile;
 pub mod plugins;
 pub mod process_tools;
 pub mod project_instructions;
@@ -127,14 +128,21 @@ pub use orchestrator::{
 pub use orchestrator_runner::{HarnessAgentRunner, HarnessRunnerEvent};
 pub use outcome::{
     append_checkpoint_restore, append_outcome_followup, append_task_outcome, build_outcome_report,
-    followup_polarity, followups_for_task, format_outcome_report, latest_primary_outcome,
+    evaluate_delivery_posture_for_workspace, evaluate_delivery_posture_from_data, followup_polarity,
+    followups_for_task, format_outcome_report, latest_primary_outcome,
     load_outcomes_and_followups, normalized_edit_distance, now_millis, outcome_by_task_id,
     parse_since_duration_ms, primary_outcomes_for_session, recommend_delivery_posture,
     reconcile_draft_receipt, reconcile_state_receipt, record_checkpoint_rollback, record_followup,
     wilson_ci, workspace_events_db_path, ActionReceipt, BaselineReadiness, CategorySingularity,
     DeliveryPosture, FollowupSignal, MemoryFeedback, OutcomeFollowup, OutcomeReport,
-    OutcomeSliceReport, RouteKey, RoutingStats, ShadowSummary, SingularityStatus, TaskCategory,
-    TaskOutcome, TaskRole, WilsonCi,
+    OutcomeSliceReport, PostureDecision, RouteKey, RoutingStats, ShadowSummary, SingularityStatus,
+    TaskCategory, TaskOutcome, TaskRole, WilsonCi,
+};
+pub use personal_profile::{
+    contains_sensitive_secret, default_global_watchcat_dir, global_memory_db_path,
+    load_personal_profile, personal_profile_path, save_personal_profile, GlobalMemoryEntry,
+    GlobalMemoryRecall, GlobalMemoryStore, HabitStatus, MemoryTier, PersonalProfile, ProfileSource,
+    QuietHours, PROCEDURAL_PROMOTION_THRESHOLD,
 };
 pub use plugins::{
     discover_codex_apps, discover_codex_hooks, discover_codex_mcp_servers, discover_marketplaces,

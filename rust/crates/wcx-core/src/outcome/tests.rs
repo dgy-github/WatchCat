@@ -856,3 +856,165 @@ fn pa_categories_draft_reconciliation_and_delivery_postures_work() {
         DeliveryPosture::L0Digest
     );
 }
+
+#[test]
+fn pa_lexicon_and_posture_gate_enforce_shadow_and_l0_suppression() {
+    use std::collections::BTreeMap;
+
+    let lexicon = BTreeMap::from([
+        (
+            "mail_triage".to_string(),
+            vec!["账单核对".to_string(), "周报归档".to_string()],
+        ),
+        (
+            "schedule_coord".to_string(),
+            vec!["约访".to_string()],
+        ),
+    ]);
+    assert_eq!(
+        TaskCategory::classify_with_lexicon(
+            "帮我做一次账单核对",
+            &["read_file".to_string()],
+            false,
+            &lexicon
+        ),
+        TaskCategory::Triage
+    );
+    assert_eq!(
+        TaskCategory::classify_with_lexicon(
+            "安排下周客户约访",
+            &["read_file".to_string()],
+            false,
+            &lexicon
+        ),
+        TaskCategory::Schedule
+    );
+
+    // Build 32 accepted outcomes over 16 days with shadow memory telemetry.
+    let mut outcomes = Vec::new();
+    let mut followups = Vec::new();
+    let t0 = 1_798_000_000_000_u64;
+    for i in 0..32u64 {
+        let cat = if i < 20 {
+            TaskCategory::Triage
+        } else {
+            TaskCategory::Docs
+        };
+        let mut o = sample_outcome(&format!("pg-{i}"), TaskRole::Primary, cat);
+        o.timestamp_ms = t0 + i * 12 * 3_600_000;
+        o.duration_ms = 10_000;
+        o.memory_rank_changed = Some(i % 2 == 0);
+        if i < 6 {
+            o.receipts.push(ActionReceipt::ProactiveCard {
+                card_id: format!("card-{i}"),
+                action_kind: "digest".into(),
+            });
+            followups.push(OutcomeFollowup {
+                task_id: o.task_id.clone(),
+                signal: if i < 4 {
+                    FollowupSignal::Dismissed {
+                        card_id: Some(format!("card-{i}")),
+                        reason: Some("noisy".into()),
+                    }
+                } else {
+                    FollowupSignal::Accepted
+                },
+                timestamp_ms: o.timestamp_ms + 11_000,
+            });
+        } else {
+            followups.push(OutcomeFollowup {
+                task_id: o.task_id.clone(),
+                signal: FollowupSignal::Accepted,
+                timestamp_ms: o.timestamp_ms + 11_000,
+            });
+        }
+        outcomes.push(o);
+    }
+
+    // Shadow mode keeps effective_posture at L1 even when L0 is recommended.
+    let shadow_dec = evaluate_delivery_posture_from_data(
+        &outcomes,
+        &followups,
+        TaskCategory::Triage,
+        true,
+        "shadow",
+    );
+    assert_eq!(shadow_dec.recommended_posture, DeliveryPosture::L0Digest);
+    assert_eq!(shadow_dec.effective_posture, DeliveryPosture::L1StagedDraft);
+    assert!(shadow_dec.shadow_only);
+    assert!(shadow_dec.proactive_samples >= 5);
+
+    // Live mode (`on`) with proactive_ready (14+ days & 30+ proactive samples) enforces L0 suppression.
+    let mut live_outcomes = Vec::new();
+    let mut live_followups = Vec::new();
+    for i in 0..35u64 {
+        let mut o = sample_outcome(&format!("live-triage-{i}"), TaskRole::Primary, TaskCategory::Triage);
+        o.timestamp_ms = t0 + i * 12 * 3_600_000;
+        o.duration_ms = 5_000;
+        o.receipts.push(ActionReceipt::ProactiveCard {
+            card_id: format!("live-card-{i}"),
+            action_kind: "digest".into(),
+        });
+        live_followups.push(OutcomeFollowup {
+            task_id: o.task_id.clone(),
+            signal: if i < 20 {
+                FollowupSignal::Dismissed {
+                    card_id: Some(format!("live-card-{i}")),
+                    reason: Some("noisy".into()),
+                }
+            } else {
+                FollowupSignal::Accepted
+            },
+            timestamp_ms: o.timestamp_ms + 6_000,
+        });
+        live_outcomes.push(o);
+    }
+    let l0_live = evaluate_delivery_posture_from_data(
+        &live_outcomes,
+        &live_followups,
+        TaskCategory::Triage,
+        true,
+        "on",
+    );
+    assert!(!l0_live.shadow_only);
+    assert!(l0_live.baseline_ready);
+    assert_eq!(l0_live.effective_posture, DeliveryPosture::L0Digest);
+
+    // Crossed singularity category with low dismissal rate -> L2 for reversible, L1 for irreversible.
+    let mut good_outcomes = Vec::new();
+    let mut good_followups = Vec::new();
+    for i in 0..35u64 {
+        let mut o = sample_outcome(&format!("good-docs-{i}"), TaskRole::Primary, TaskCategory::Docs);
+        o.timestamp_ms = t0 + i * 12 * 3_600_000;
+        o.duration_ms = 5_000;
+        o.receipts.push(ActionReceipt::ProactiveCard {
+            card_id: format!("good-card-{i}"),
+            action_kind: "summary".into(),
+        });
+        good_followups.push(OutcomeFollowup {
+            task_id: o.task_id.clone(),
+            signal: FollowupSignal::Accepted,
+            timestamp_ms: o.timestamp_ms + 6_000,
+        });
+        good_outcomes.push(o);
+    }
+    let l2_rev = evaluate_delivery_posture_from_data(
+        &good_outcomes,
+        &good_followups,
+        TaskCategory::Docs,
+        true,
+        "on",
+    );
+    assert!(!l2_rev.shadow_only);
+    assert!(l2_rev.singularity_reached);
+    assert_eq!(l2_rev.effective_posture, DeliveryPosture::L2BoundedAuto);
+
+    let l1_irrev = evaluate_delivery_posture_from_data(
+        &good_outcomes,
+        &good_followups,
+        TaskCategory::Docs,
+        false,
+        "on",
+    );
+    assert_eq!(l1_irrev.effective_posture, DeliveryPosture::L1StagedDraft);
+}

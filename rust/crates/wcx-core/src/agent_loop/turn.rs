@@ -53,6 +53,7 @@ impl TurnState {
 struct PromptContext {
     tool_query: String,
     runtime_notes: Vec<String>,
+    trailing_runtime_notes: Vec<String>,
     deliverable: Option<DeliverableRequirement>,
 }
 
@@ -627,10 +628,24 @@ async fn prepare_prompt(
     if !recall.text.is_empty() {
         runtime_notes.push(format!("[memory recall for this prompt]\n{}", recall.text));
     }
+    let mut trailing_runtime_notes = Vec::new();
+    if let Some(global_memory) = &agent.tools.ctx.global_memory {
+        let now_i64 = i64::try_from(crate::outcome::now_millis()).unwrap_or(i64::MAX);
+        let global_recall = global_memory.recall_for_prompt(&tool_query, now_i64, 3, 4);
+        if !global_recall.text.is_empty() {
+            // Keep dynamic global memory recall in the trailing reminder slot so
+            // the multi-turn system prefix stays byte-stable for KV cache hits.
+            trailing_runtime_notes.push(format!(
+                "[global personal memory]\n{}",
+                global_recall.text
+            ));
+        }
+    }
     Ok(PromptContext {
         deliverable: DeliverableRequirement::detect(&tool_query, &agent.tools.ctx.workspace),
         tool_query,
         runtime_notes,
+        trailing_runtime_notes,
     })
 }
 
@@ -667,7 +682,7 @@ async fn request_model(
     );
     notes.extend(prompt.runtime_notes.clone());
 
-    let mut trailing_notes = Vec::new();
+    let mut trailing_notes = prompt.trailing_runtime_notes.clone();
     if prompt.deliverable.is_some() && !deliverable_ready {
         trailing_notes.push(
             "The user explicitly requested a generated PDF deliverable. Do not finish with research or Markdown only. Create or update a valid PDF file in this workspace during this turn, verify it, and include its path in the final answer. An unchanged PDF from an earlier turn does not satisfy this request."

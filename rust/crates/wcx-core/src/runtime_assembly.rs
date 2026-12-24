@@ -12,12 +12,14 @@ use wcx_config::{Config, HookConfig};
 use wcx_context::{ContextEntry, TextContextFragment};
 
 use crate::goal_tools::GoalToolService;
+use crate::personal_profile::{GlobalMemoryStore, PersonalProfile};
 use crate::{
     install_llm_provider_factory, AgentRuntimeProfile, ApprovalHandler, Genome,
     HarnessRuntimeBuilder, MemoryStore, SessionGrants, Skill, ToolContext, ToolRegistry,
     UserQuestionHandler,
 };
 
+const PERSONAL_PROFILE_ORDER: u16 = 5;
 const INSTRUCTIONS_ORDER: u16 = 10;
 const SKILLS_ORDER: u16 = 20;
 const PLAN_ORDER: u16 = 30;
@@ -28,6 +30,8 @@ pub struct RuntimeContextSources {
     pub skills: Vec<Skill>,
     pub plan_note: String,
     pub memory: Option<Rc<MemoryStore>>,
+    pub personal_profile: Option<Rc<PersonalProfile>>,
+    pub global_memory: Option<Rc<GlobalMemoryStore>>,
     pub hooks: Vec<HookConfig>,
     pub genome: Genome,
 }
@@ -39,6 +43,8 @@ impl RuntimeContextSources {
             skills,
             plan_note,
             memory: None,
+            personal_profile: None,
+            global_memory: None,
             hooks: Vec::new(),
             genome: Genome::default(),
         }
@@ -46,6 +52,16 @@ impl RuntimeContextSources {
 
     pub fn with_memory(mut self, memory: Rc<MemoryStore>) -> Self {
         self.memory = Some(memory);
+        self
+    }
+
+    pub fn with_personal_profile(mut self, profile: Rc<PersonalProfile>) -> Self {
+        self.personal_profile = Some(profile);
+        self
+    }
+
+    pub fn with_global_memory(mut self, store: Rc<GlobalMemoryStore>) -> Self {
+        self.global_memory = Some(store);
         self
     }
 
@@ -191,6 +207,12 @@ impl ConfiguredHarnessRuntime {
         if let Some(memory) = sources.memory {
             context = context.with_memory(memory);
         }
+        if let Some(profile) = sources.personal_profile {
+            context = context.with_personal_profile(profile);
+        }
+        if let Some(global_memory) = sources.global_memory {
+            context = context.with_global_memory(global_memory);
+        }
         if let Some(goal_service) = bindings.goal_service {
             context = context.with_goal_service(goal_service);
         }
@@ -208,7 +230,19 @@ impl ConfiguredHarnessRuntime {
 }
 
 fn context_entries(sources: &RuntimeContextSources) -> Vec<ContextEntry> {
-    vec![
+    let profile_block = sources
+        .personal_profile
+        .as_ref()
+        .map(|p| p.render_static_prompt_block())
+        .unwrap_or_default();
+    let mut entries = Vec::with_capacity(4);
+    if !profile_block.is_empty() {
+        entries.push(ContextEntry {
+            order: PERSONAL_PROFILE_ORDER,
+            fragment: TextContextFragment::new("personal_profile", profile_block, 4_000),
+        });
+    }
+    entries.extend([
         ContextEntry {
             order: INSTRUCTIONS_ORDER,
             fragment: TextContextFragment::new(
@@ -229,7 +263,8 @@ fn context_entries(sources: &RuntimeContextSources) -> Vec<ContextEntry> {
             order: PLAN_ORDER,
             fragment: TextContextFragment::new("plan_mode", sources.plan_note.clone(), 4_000),
         },
-    ]
+    ]);
+    entries
 }
 
 #[cfg(test)]

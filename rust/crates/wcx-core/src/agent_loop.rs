@@ -917,8 +917,19 @@ impl AgentLoop {
         };
 
         let has_deliverable = !self.last_files_touched.is_empty() || !result.tools_used.is_empty();
-        let category =
-            crate::outcome::TaskCategory::classify(query_text, &result.tools_used, has_deliverable);
+        let category = match &self.tools.ctx.personal_profile {
+            Some(profile) => crate::outcome::TaskCategory::classify_with_lexicon(
+                query_text,
+                &result.tools_used,
+                has_deliverable,
+                &profile.pa_category_lexicon,
+            ),
+            None => crate::outcome::TaskCategory::classify(
+                query_text,
+                &result.tools_used,
+                has_deliverable,
+            ),
+        };
         let permission_mode = self
             .policy_service
             .as_ref()

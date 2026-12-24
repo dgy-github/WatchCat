@@ -206,6 +206,10 @@ pub struct ToolContext {
     pub(crate) terminal_manager: Rc<tokio::sync::Mutex<TerminalManager>>,
     /// Optional project memory store. When set, the `remember` tool is exposed.
     pub memory: Option<Rc<MemoryStore>>,
+    /// Optional explicit user profile loaded from `~/.watchcat/profile.toml`.
+    pub personal_profile: Option<Rc<crate::personal_profile::PersonalProfile>>,
+    /// Optional 3-tier global personal memory (`~/.watchcat/memory_global.sqlite`).
+    pub global_memory: Option<Rc<crate::personal_profile::GlobalMemoryStore>>,
     /// Web search backend ("duckduckgo" | "tavily") and its key (for tavily).
     pub search_provider: String,
     pub search_api_key: String,
@@ -251,6 +255,8 @@ impl ToolContext {
             process_manager: Rc::new(tokio::sync::Mutex::new(ProcessManager::default())),
             terminal_manager: Rc::new(tokio::sync::Mutex::new(TerminalManager::default())),
             memory: None,
+            personal_profile: None,
+            global_memory: None,
             search_provider: "duckduckgo".to_string(),
             search_api_key: String::new(),
             tool_catalog: Rc::new(RefCell::new(Vec::new())),
@@ -350,6 +356,22 @@ impl ToolContext {
 
     pub fn with_context_entries(mut self, entries: Vec<ContextEntry>) -> Self {
         self.context_entries = Rc::new(entries);
+        self
+    }
+
+    pub fn with_personal_profile(
+        mut self,
+        profile: Rc<crate::personal_profile::PersonalProfile>,
+    ) -> Self {
+        self.personal_profile = Some(profile);
+        self
+    }
+
+    pub fn with_global_memory(
+        mut self,
+        store: Rc<crate::personal_profile::GlobalMemoryStore>,
+    ) -> Self {
+        self.global_memory = Some(store);
         self
     }
 

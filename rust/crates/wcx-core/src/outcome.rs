@@ -302,6 +302,61 @@ impl TaskCategory {
         }
         Self::Other
     }
+
+    /// Parse a category identifier or PA roadmap alias into [`TaskCategory`].
+    pub fn from_str_name(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "bugfix" => Some(Self::Bugfix),
+            "feature" => Some(Self::Feature),
+            "refactor" => Some(Self::Refactor),
+            "test" => Some(Self::Test),
+            "build" => Some(Self::Build),
+            "docs" | "doc_briefing" => Some(Self::Docs),
+            "explain" => Some(Self::Explain),
+            "comms_draft" | "mail_draft" => Some(Self::CommsDraft),
+            "schedule" | "schedule_coord" => Some(Self::Schedule),
+            "triage" | "mail_triage" => Some(Self::Triage),
+            "research" | "web_research" => Some(Self::Research),
+            "chat" => Some(Self::Chat),
+            "other" | "desktop_ops" => Some(Self::Other),
+            _ => None,
+        }
+    }
+
+    /// Deterministic classification that first honors user-configured PA lexicon
+    /// terms from `~/.watchcat/profile.toml`, then falls back to [`Self::classify`].
+    pub fn classify_with_lexicon(
+        query: &str,
+        tools_used: &[String],
+        has_deliverable: bool,
+        custom_lexicon: &BTreeMap<String, Vec<String>>,
+    ) -> Self {
+        if !custom_lexicon.is_empty() && !(tools_used.is_empty() && !has_deliverable) {
+            let has_code_edit_tool = tools_used.iter().any(|t| {
+                matches!(
+                    t.as_str(),
+                    "write_file" | "edit_file" | "apply_patch" | "multi_edit" | "str_replace_editor"
+                )
+            });
+            if !has_code_edit_tool {
+                let q = query.trim().to_lowercase();
+                for (cat_name, terms) in custom_lexicon {
+                    if let Some(cat) = Self::from_str_name(cat_name) {
+                        let refs: Vec<String> = terms
+                            .iter()
+                            .map(|t| t.trim().to_lowercase())
+                            .filter(|t| !t.is_empty())
+                            .collect();
+                        let borrowed: Vec<&str> = refs.iter().map(String::as_str).collect();
+                        if !borrowed.is_empty() && contains_term_any(&q, &borrowed) {
+                            return cat;
+                        }
+                    }
+                }
+            }
+        }
+        Self::classify(query, tools_used, has_deliverable)
+    }
 }
 
 /// Orchestrator / execution routing key attached to a task outcome.
@@ -357,6 +412,31 @@ pub enum DeliveryPosture {
     L1StagedDraft,
     /// Bounded auto-execution for reversible actions once the category crosses singularity.
     L2BoundedAuto,
+}
+
+impl DeliveryPosture {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::L0Digest => "l0_digest",
+            Self::L1StagedDraft => "l1_staged_draft",
+            Self::L2BoundedAuto => "l2_bounded_auto",
+        }
+    }
+}
+
+/// Auditable runtime decision produced by [`evaluate_delivery_posture_for_workspace`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PostureDecision {
+    pub category: TaskCategory,
+    pub recommended_posture: DeliveryPosture,
+    pub effective_posture: DeliveryPosture,
+    pub shadow_only: bool,
+    pub baseline_ready: bool,
+    pub singularity_reached: bool,
+    pub proactive_samples: usize,
+    pub dismissal_rate: f64,
+    pub reason: String,
 }
 
 /// Complete record of a single turn's execution outcome.
@@ -546,6 +626,8 @@ pub struct BaselineReadiness {
     pub categories_ready: Vec<String>,
     pub memory_ready: bool,
     pub routing_ready: bool,
+    #[serde(default)]
+    pub proactive_ready: bool,
     /// Unmet criteria, human-readable.
     pub blockers: Vec<String>,
 }
@@ -591,11 +673,15 @@ fn baseline_readiness(
             shadow.routing_would_upgrade_determined
         ));
     }
+    let proactive_ready = days_observed >= BASELINE_MIN_DAYS
+        && (categories_ready.len() >= BASELINE_MIN_CATEGORIES
+            || shadow.proactive_observed >= MIN_BASELINE_CATEGORY_SAMPLE);
     BaselineReadiness {
         days_observed,
         categories_ready,
         memory_ready: common.is_empty() && memory_sample_ok,
         routing_ready: common.is_empty() && routing_sample_ok,
+        proactive_ready,
         blockers,
     }
 }
@@ -629,6 +715,139 @@ pub fn recommend_delivery_posture(
         DeliveryPosture::L2BoundedAuto
     } else {
         DeliveryPosture::L1StagedDraft
+    }
+}
+
+/// Evaluate the runtime [`DeliveryPosture`] valve for a category in `workspace`
+/// from the rolling 30-day outcome store, honoring the 14-day shadow baseline
+/// gate and fail-closed `feedback_mode == "on"` requirement.
+pub fn evaluate_delivery_posture_for_workspace(
+    workspace: &Path,
+    category: TaskCategory,
+    reversible: bool,
+    feedback_mode: &str,
+    now_ms: Option<u64>,
+) -> PostureDecision {
+    let reference_now = now_ms.unwrap_or_else(self::now_millis);
+    let since_30d = reference_now.saturating_sub(30 * 86_400_000);
+    let db_path = workspace_events_db_path(workspace, None);
+    let loaded = ContextStore::open(db_path)
+        .and_then(|store| load_outcomes_and_followups(&store, Some(since_30d)));
+
+    let (outcomes, followups) = loaded.unwrap_or_default();
+    evaluate_delivery_posture_from_data(&outcomes, &followups, category, reversible, feedback_mode)
+}
+
+/// Pure evaluation helper shared by [`evaluate_delivery_posture_for_workspace`]
+/// and deterministic unit tests.
+pub fn evaluate_delivery_posture_from_data(
+    outcomes: &[TaskOutcome],
+    followups: &[OutcomeFollowup],
+    category: TaskCategory,
+    reversible: bool,
+    feedback_mode: &str,
+) -> PostureDecision {
+    let report = build_outcome_report(outcomes, followups, "30d", &[]);
+    let followup_map = group_followups(followups);
+    let mut proactive_samples = 0usize;
+    let mut proactive_dismissed = 0usize;
+    for o in outcomes {
+        if o.category != category {
+            continue;
+        }
+        let is_primary_or_proactive = o.role == TaskRole::Primary
+            || (o.role == TaskRole::GoalRound && !o.receipts.is_empty());
+        if !is_primary_or_proactive {
+            continue;
+        }
+        let fups = followup_map
+            .get(&o.task_id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let has_dismissed = fups
+            .iter()
+            .any(|f| matches!(f.signal, FollowupSignal::Dismissed { .. }));
+        if (!o.receipts.is_empty() || has_dismissed) && !fups.is_empty() {
+            proactive_samples += 1;
+            if has_dismissed {
+                proactive_dismissed += 1;
+            }
+        }
+    }
+    let dismissal_rate = if proactive_samples > 0 {
+        proactive_dismissed as f64 / proactive_samples as f64
+    } else {
+        0.0
+    };
+    let effective_dismissal = if proactive_samples >= 5 {
+        dismissal_rate
+    } else {
+        0.0
+    };
+    let singularity = report
+        .category_singularity
+        .iter()
+        .find(|entry| entry.category == category.as_str())
+        .map(|entry| entry.status.clone())
+        .unwrap_or(SingularityStatus {
+            reached: false,
+            sample_size: 0,
+            min_required_sample: SINGULARITY_MIN_SAMPLE,
+            acr_strict: 0.0,
+            acr_strict_lower_bound: 0.0,
+            target_lower_bound: SINGULARITY_TARGET_LOWER_BOUND,
+            distance_to_singularity: -SINGULARITY_TARGET_LOWER_BOUND,
+            rework_rate: 0.0,
+            max_rework_rate: SINGULARITY_MAX_REWORK_RATE,
+        });
+    let recommended = recommend_delivery_posture(&singularity, reversible, effective_dismissal);
+    let baseline_ready = report.baseline.proactive_ready || report.baseline.memory_ready;
+    let shadow_only = feedback_mode.trim() != "on" || !baseline_ready;
+    let effective = if shadow_only {
+        DeliveryPosture::L1StagedDraft
+    } else {
+        recommended
+    };
+    let reason = if shadow_only {
+        format!(
+            "shadow gate active (mode={}, baseline_ready={}); keeping L1 draft while recommending {}",
+            feedback_mode.trim(),
+            baseline_ready,
+            recommended.as_str()
+        )
+    } else if recommended == DeliveryPosture::L0Digest {
+        format!(
+            "high dismissal rate {:.0}% ({}/{}) -> L0 digest suppression",
+            dismissal_rate * 100.0,
+            proactive_dismissed,
+            proactive_samples
+        )
+    } else if recommended == DeliveryPosture::L2BoundedAuto {
+        format!(
+            "singularity reached (n={}, LB={:.1}%, rework={:.1}%) on reversible action -> L2 bounded auto",
+            singularity.sample_size,
+            singularity.acr_strict_lower_bound * 100.0,
+            singularity.rework_rate * 100.0
+        )
+    } else if !reversible {
+        "irreversible action locked to L1 staged draft".to_string()
+    } else {
+        format!(
+            "below singularity (n={}, LB={:.1}%) -> L1 staged draft",
+            singularity.sample_size,
+            singularity.acr_strict_lower_bound * 100.0
+        )
+    };
+    PostureDecision {
+        category,
+        recommended_posture: recommended,
+        effective_posture: effective,
+        shadow_only,
+        baseline_ready,
+        singularity_reached: singularity.reached,
+        proactive_samples,
+        dismissal_rate,
+        reason,
     }
 }
 
