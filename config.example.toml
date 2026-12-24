@@ -68,3 +68,16 @@ routing = "shadow"
 # digest_schedule = "workday_morning"
 # max_attachment_mb = 10
 # allow_third_party_send = false
+
+# Controlled Browser Use (CDP over loopback only; isolated profile & downloads).
+# Defaults to enabled = false (fail-closed). Launch Chromium with:
+#   chrome --remote-debugging-port=9222 --user-data-dir=~/.watchcat/browser-profile
+# [browser]
+# enabled = false
+# cdp_url = "http://127.0.0.1:9222"
+# profile_dir = ""                     # default: ~/.watchcat/browser-profile
+# downloads_dir = ""                   # default: ~/.watchcat/downloads
+# allowed_domains = []                 # empty = allow any non-denied http/https domain
+# denied_domains = []                  # always takes precedence over allowed_domains
+# sensitive_url_patterns = []          # extra substrings that trigger L1 human takeover
+# action_timeout_ms = 15000

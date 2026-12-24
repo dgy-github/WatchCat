@@ -168,6 +168,57 @@ impl AgentMailConfig {
     }
 }
 
+/// Controlled Browser Use (CDP) configuration (`[browser]` in `~/.watchcat/config.toml`).
+///
+/// Defaults to `enabled = false` (fail-closed) and loopback-only CDP endpoints.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct BrowserConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_browser_cdp_url")]
+    pub cdp_url: String,
+    #[serde(default)]
+    pub profile_dir: Option<PathBuf>,
+    #[serde(default)]
+    pub downloads_dir: Option<PathBuf>,
+    #[serde(default)]
+    pub allowed_domains: Vec<String>,
+    #[serde(default)]
+    pub denied_domains: Vec<String>,
+    #[serde(default)]
+    pub sensitive_url_patterns: Vec<String>,
+    #[serde(default = "default_browser_action_timeout_ms")]
+    pub action_timeout_ms: u64,
+}
+
+fn default_browser_cdp_url() -> String {
+    "http://127.0.0.1:9222".to_string()
+}
+
+fn default_browser_action_timeout_ms() -> u64 {
+    15_000
+}
+
+impl Default for BrowserConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            cdp_url: default_browser_cdp_url(),
+            profile_dir: None,
+            downloads_dir: None,
+            allowed_domains: Vec::new(),
+            denied_domains: Vec::new(),
+            sensitive_url_patterns: Vec::new(),
+            action_timeout_ms: default_browser_action_timeout_ms(),
+        }
+    }
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    let trimmed = host.trim().trim_start_matches('[').trim_end_matches(']');
+    trimmed.eq_ignore_ascii_case("localhost") || trimmed == "127.0.0.1" || trimmed == "::1"
+}
+
 /// Resolved runtime configuration — mirrors the Python `Config` dataclass.
 ///
 /// The API key is never logged or printed; use [`Config::redacted`] for
@@ -248,6 +299,8 @@ pub struct Config {
     pub os_sandbox: String,
     /// Remote Agent Mail (IMAP/SMTP) configuration (`[agent_mail]`).
     pub agent_mail: AgentMailConfig,
+    /// Controlled Browser Use (CDP) configuration (`[browser]`).
+    pub browser: BrowserConfig,
     pub hooks: Vec<HookConfig>,
     /// MCP servers loaded from `~/.watchcat/mcp.toml`.
     pub mcp_servers: Vec<McpServerConfig>,
@@ -305,6 +358,7 @@ impl Default for Config {
             jev_mode: "off".to_string(),
             os_sandbox: "off".to_string(),
             agent_mail: AgentMailConfig::default(),
+            browser: BrowserConfig::default(),
             hooks: vec![],
             mcp_servers: vec![],
         }
@@ -416,6 +470,32 @@ impl Config {
                     "Invalid agent_mail.allowed_senders: at least one allowed sender is required when agent_mail.enabled = true."
                         .to_string(),
                 ));
+            }
+        }
+        if self.browser.enabled {
+            let parsed = url::Url::parse(self.browser.cdp_url.trim()).map_err(|err| {
+                ConfigError(format!(
+                    "Invalid browser.cdp_url {:?}: {err}",
+                    self.browser.cdp_url
+                ))
+            })?;
+            if !matches!(parsed.scheme(), "http" | "https") {
+                return Err(ConfigError(format!(
+                    "Invalid browser.cdp_url scheme {:?}; expected http or https.",
+                    parsed.scheme()
+                )));
+            }
+            let host = parsed.host_str().unwrap_or("");
+            if !is_loopback_host(host) {
+                return Err(ConfigError(format!(
+                    "Invalid browser.cdp_url host {host:?}; only loopback hosts (127.0.0.1, localhost, [::1]) are allowed."
+                )));
+            }
+            if !(500..=120_000).contains(&self.browser.action_timeout_ms) {
+                return Err(ConfigError(format!(
+                    "Invalid browser.action_timeout_ms {}; expected 500..=120000.",
+                    self.browser.action_timeout_ms
+                )));
             }
         }
         if !(1..=128).contains(&self.max_parallel_tool_calls) {

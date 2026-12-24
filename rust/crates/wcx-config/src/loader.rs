@@ -215,6 +215,65 @@ fn parse_agent_mail(raw: &Table, env: &HashMap<String, String>) -> crate::AgentM
     cfg
 }
 
+fn parse_browser(raw: &Table, env: &HashMap<String, String>) -> crate::BrowserConfig {
+    let mut cfg = crate::BrowserConfig::default();
+    if let Some(table) = raw.get("browser").and_then(|v| v.as_table()) {
+        if let Some(enabled) = table.get("enabled").and_then(|v| v.as_bool()) {
+            cfg.enabled = enabled;
+        }
+        if let Some(v) = str_val(table, "cdp_url") {
+            cfg.cdp_url = v.trim().to_string();
+        }
+        if let Some(v) = str_val(table, "profile_dir").filter(|s| !s.trim().is_empty()) {
+            cfg.profile_dir = Some(PathBuf::from(v.trim()));
+        }
+        if let Some(v) = str_val(table, "downloads_dir").filter(|s| !s.trim().is_empty()) {
+            cfg.downloads_dir = Some(PathBuf::from(v.trim()));
+        }
+        if let Some(arr) = table.get("allowed_domains").and_then(|v| v.as_array()) {
+            cfg.allowed_domains = arr
+                .iter()
+                .filter_map(|item| item.as_str())
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .collect();
+        }
+        if let Some(arr) = table.get("denied_domains").and_then(|v| v.as_array()) {
+            cfg.denied_domains = arr
+                .iter()
+                .filter_map(|item| item.as_str())
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .collect();
+        }
+        if let Some(arr) = table
+            .get("sensitive_url_patterns")
+            .and_then(|v| v.as_array())
+        {
+            cfg.sensitive_url_patterns = arr
+                .iter()
+                .filter_map(|item| item.as_str())
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .collect();
+        }
+        if let Some(v) = table
+            .get("action_timeout_ms")
+            .and_then(|v| v.as_integer())
+            .and_then(|n| u64::try_from(n).ok())
+        {
+            cfg.action_timeout_ms = v;
+        }
+    }
+    if let Some(v) = env.get("WCX_BROWSER_ENABLED").filter(|v| !v.is_empty()) {
+        cfg.enabled = as_bool(Some(v.as_str()), cfg.enabled);
+    }
+    if let Some(v) = env.get("WCX_BROWSER_CDP_URL").filter(|v| !v.is_empty()) {
+        cfg.cdp_url = v.trim().to_string();
+    }
+    cfg
+}
+
 fn parse_hooks(raw: &Table) -> Vec<HookConfig> {
     raw.get("hooks")
         .and_then(|v| v.as_array())
@@ -750,6 +809,7 @@ pub(crate) fn load_config_impl(
             .map(|s| s.trim().to_lowercase())
             .unwrap_or_else(|| "off".into()),
         agent_mail: parse_agent_mail(&nano_raw, env),
+        browser: parse_browser(&nano_raw, env),
         hooks: parse_hooks(&nano_raw),
         mcp_servers: vec![],
     };

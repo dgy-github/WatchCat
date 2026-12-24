@@ -780,3 +780,68 @@ allowed_senders = []
         vec!["owner@qq.com", "backup@163.com"]
     );
 }
+
+#[test]
+fn browser_defaults_disabled_parses_toml_and_enforces_loopback_cdp_url() {
+    let default_cfg = Config::default();
+    assert!(!default_cfg.browser.enabled);
+    assert_eq!(default_cfg.browser.cdp_url, "http://127.0.0.1:9222");
+    assert_eq!(default_cfg.browser.action_timeout_ms, 15_000);
+
+    let tmp = unique_temp_dir("wcx_config_test_browser");
+    let nano = tmp.join("nano.toml");
+    write(
+        &nano,
+        r#"
+api_key = "sk-test"
+[browser]
+enabled = true
+cdp_url = "http://localhost:9333"
+allowed_domains = ["Example.COM", "docs.rs"]
+denied_domains = ["Pay.Example.com"]
+sensitive_url_patterns = ["internal-admin"]
+action_timeout_ms = 20000
+"#,
+    );
+    let paths = ConfigPaths {
+        deepseek: tmp.join("nope.toml"),
+        codex: tmp.join("nope-codex.toml"),
+        watchcat: nano,
+    };
+    let cfg = load_config_impl(
+        Overrides {
+            workspace: Some(tmp.clone()),
+            ..Default::default()
+        },
+        &paths,
+        &empty_env(),
+    )
+    .unwrap();
+    cfg.validate().unwrap();
+    assert!(cfg.browser.enabled);
+    assert_eq!(cfg.browser.cdp_url, "http://localhost:9333");
+    assert_eq!(cfg.browser.allowed_domains, vec!["example.com", "docs.rs"]);
+    assert_eq!(cfg.browser.denied_domains, vec!["pay.example.com"]);
+    assert_eq!(cfg.browser.sensitive_url_patterns, vec!["internal-admin"]);
+    assert_eq!(cfg.browser.action_timeout_ms, 20_000);
+
+    // Remote CDP endpoints must be rejected.
+    let mut remote_env = empty_env();
+    remote_env.insert("WCX_BROWSER_CDP_URL".into(), "http://evil.example:9222".into());
+    let cfg_remote = load_config_impl(
+        Overrides {
+            workspace: Some(tmp.clone()),
+            ..Default::default()
+        },
+        &paths,
+        &remote_env,
+    )
+    .unwrap();
+    assert!(cfg_remote.validate().is_err());
+
+    // Timeout out of bounds must be rejected.
+    let mut bad_timeout = cfg.clone();
+    bad_timeout.browser.action_timeout_ms = 100;
+    assert!(bad_timeout.validate().is_err());
+    let _ = std::fs::remove_dir_all(&tmp);
+}
