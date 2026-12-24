@@ -21,15 +21,17 @@ use wcx_app_server::{
 };
 use wcx_config::{load_config, AgentMailConfig, Config, Overrides};
 use wcx_core::{
-    admit_inbound_mail, build_digest_mail_report, discover_codex_hooks, discover_skills,
-    list_pending_inbox_draft_summaries, load_agent_mail_state, load_workspace_instructions,
-    new_session_id, poll_workspace_connectors, resolve_inbox_draft_from_mail,
-    save_agent_mail_state, ActionReceipt, AgentLoop, ApprovalDecision, ApprovalHandler,
-    ApprovalRequest, ConfiguredHarnessRuntime, ContextServiceDescriptor, FeedTransport, Genome,
-    GoalToolService, MailAdmissionOutcome, MailCommandKind, MailEgressTransport,
-    MailIngressTransport, MailRejectReason, MemoryStore, OutboundMailReport, Provider,
-    RuntimeContextSources, RuntimeHostBindings, Session, SessionGrants, UserQuestionHandler,
-    UserQuestionRequest,
+    admit_inbound_mail, build_digest_mail_report, default_global_watchcat_dir,
+    discover_codex_hooks, discover_skills, evaluate_delivery_posture_for_workspace,
+    global_memory_db_path, list_pending_inbox_draft_summaries, load_agent_mail_state,
+    load_personal_profile, load_workspace_instructions, new_session_id,
+    poll_workspace_connectors, resolve_inbox_draft_from_mail, save_agent_mail_state,
+    ActionReceipt, AgentLoop, ApprovalDecision, ApprovalHandler, ApprovalRequest,
+    ConfiguredHarnessRuntime, ContextServiceDescriptor, DeliveryPosture, FeedTransport, Genome,
+    GlobalMemoryStore, GoalToolService, MailAdmissionOutcome, MailCommandKind,
+    MailEgressTransport, MailIngressTransport, MailRejectReason, MemoryStore, OutboundMailReport,
+    Provider, RuntimeContextSources, RuntimeHostBindings, Session, SessionGrants, TaskCategory,
+    UserQuestionHandler, UserQuestionRequest,
 };
 use wcx_protocol::{
     ClientRequest, ExecutionMode, GoalActivation, GoalBlockReason, GoalPhase, GoalRef, GoalView,
@@ -215,6 +217,9 @@ pub(crate) struct DaemonWakeOutcome {
     pub final_text: String,
     pub prompt_tokens: i64,
     pub completion_tokens: i64,
+    pub recommended_posture: String,
+    pub effective_posture: String,
+    pub posture_shadow_only: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
@@ -511,6 +516,10 @@ async fn process_agent_mail_cycle(
         || state.last_polled_ms == 0
         || now_ms.saturating_sub(state.last_polled_ms) >= interval_ms;
 
+    let global_dir = default_global_watchcat_dir();
+    let profile = load_personal_profile(&global_dir);
+    let global_memory = GlobalMemoryStore::open(global_memory_db_path(&global_dir)).ok();
+
     if should_poll {
         match ingress.fetch_since_uid(state.last_uid) {
             Ok(mut messages) => {
@@ -553,14 +562,41 @@ async fn process_agent_mail_cycle(
 
                             match command {
                                 MailCommandKind::DraftDecision { draft_id, decision } => {
+                                    let draft_ws = state
+                                        .workspace_for_draft(&draft_id)
+                                        .filter(|p| p.is_dir())
+                                        .unwrap_or_else(|| mail_ws.to_path_buf());
+                                    let draft_feedback_mode = load_config(Overrides {
+                                        workspace: Some(draft_ws.clone()),
+                                        ..Default::default()
+                                    })
+                                    .map(|c| c.feedback_memory)
+                                    .unwrap_or_else(|_| feedback_mode.clone());
                                     match resolve_inbox_draft_from_mail(
-                                        mail_ws,
-                                        &feedback_mode,
+                                        &draft_ws,
+                                        &draft_feedback_mode,
                                         &draft_id,
                                         decision,
                                     ) {
                                         Ok(res) => {
                                             report.mail_drafts_resolved += 1;
+                                            if let Some(gm) = &global_memory {
+                                                // Only pure accept or dismiss signals habit polarity;
+                                                // manual edits are neutral refinements, not rejections.
+                                                let polarity = match res.followup_kind.as_str() {
+                                                    "accepted" => Some(true),
+                                                    "dismissed" => Some(false),
+                                                    _ => None,
+                                                };
+                                                if let Some(accepted) = polarity {
+                                                    let _ = gm.observe_procedural_habit(
+                                                        &format!("mail_draft:{}", res.channel),
+                                                        &res.title,
+                                                        accepted,
+                                                        now_ms,
+                                                    );
+                                                }
+                                            }
                                             let reply = OutboundMailReport {
                                                 to: sender,
                                                 subject: if msg.subject.trim().is_empty() {
@@ -606,8 +642,15 @@ async fn process_agent_mail_cycle(
                                 } => {
                                     let target_ws = workspace_hint
                                         .as_deref()
-                                        .map(PathBuf::from)
-                                        .filter(|p| p.is_dir())
+                                        .and_then(|hint| {
+                                            profile
+                                                .resolve_workspace_alias(hint)
+                                                .filter(|p| p.is_dir())
+                                                .or_else(|| {
+                                                    let p = PathBuf::from(hint);
+                                                    p.is_dir().then_some(p)
+                                                })
+                                        })
                                         .unwrap_or_else(|| mail_ws.to_path_buf());
                                     execute_mail_task(
                                         app_server,
@@ -621,6 +664,8 @@ async fn process_agent_mail_cycle(
                                         refs,
                                         egress,
                                         &mut state,
+                                        global_memory.as_ref(),
+                                        now_ms,
                                         report,
                                         provider_override,
                                     )
@@ -630,10 +675,27 @@ async fn process_agent_mail_cycle(
                                     thread_id,
                                     instruction,
                                 } => {
+                                    let reply_ws = ThreadId::new(thread_id.clone())
+                                        .ok()
+                                        .and_then(|tid| {
+                                            app_server
+                                                .dispatch(ClientRequest::ThreadRead {
+                                                    thread_id: tid,
+                                                })
+                                                .ok()
+                                        })
+                                        .and_then(|out| match out.response.payload {
+                                            ResponsePayload::Thread(t) => {
+                                                let p = PathBuf::from(t.metadata.workspace);
+                                                p.is_dir().then_some(p)
+                                            }
+                                            _ => None,
+                                        })
+                                        .unwrap_or_else(|| mail_ws.to_path_buf());
                                     execute_mail_task(
                                         app_server,
                                         args,
-                                        mail_ws,
+                                        &reply_ws,
                                         Some(&thread_id),
                                         &instruction,
                                         &sender,
@@ -642,6 +704,8 @@ async fn process_agent_mail_cycle(
                                         refs,
                                         egress,
                                         &mut state,
+                                        global_memory.as_ref(),
+                                        now_ms,
                                         report,
                                         provider_override,
                                     )
@@ -663,32 +727,43 @@ async fn process_agent_mail_cycle(
         }
     }
 
-    // L0 scheduled digest email when due and there is activity or pending drafts.
+    // L0 scheduled digest email when due (respecting profile quiet_hours unless --daemon-once).
+    let in_quiet_hours = !args.daemon_once
+        && profile
+            .quiet_hours
+            .as_ref()
+            .is_some_and(|qh| qh.is_quiet_at(now_ms));
     let pending = list_pending_inbox_draft_summaries(mail_ws);
     let wake_summaries: Vec<String> = report
         .executed_wakes
         .iter()
         .map(|w| {
             format!(
-                "[{}] {}（状态：{}，草稿 {} 份）",
-                w.trigger_source, w.event_digest, w.stop_reason, w.staged_drafts
+                "[{}] {}（状态：{}，姿态：{}，草稿 {} 份）",
+                w.trigger_source,
+                w.event_digest,
+                w.stop_reason,
+                w.effective_posture,
+                w.staged_drafts
             )
         })
         .collect();
-    if let Some((digest_key, digest_report)) =
-        build_digest_mail_report(mail_cfg, &state, now_ms, &pending, &wake_summaries)
-    {
-        match egress.send_report(&digest_report) {
-            Ok(out_msg_id) => {
-                state.last_digest_digest = Some(digest_key);
-                if let Some(tag) = digest_report.draft_id_tag.as_deref() {
-                    state.bind_draft(&out_msg_id, tag);
+    if !in_quiet_hours {
+        if let Some((digest_key, digest_report)) =
+            build_digest_mail_report(mail_cfg, &state, now_ms, &pending, &wake_summaries)
+        {
+            match egress.send_report(&digest_report) {
+                Ok(out_msg_id) => {
+                    state.last_digest_digest = Some(digest_key);
+                    if let Some(tag) = digest_report.draft_id_tag.as_deref() {
+                        state.bind_draft(&out_msg_id, tag);
+                    }
+                    report.mail_reports_sent += 1;
+                    let _ = save_agent_mail_state(mail_ws, &state);
                 }
-                report.mail_reports_sent += 1;
-                let _ = save_agent_mail_state(mail_ws, &state);
-            }
-            Err(err) => {
-                report.mail_errors.push(format!("digest send failed: {err}"));
+                Err(err) => {
+                    report.mail_errors.push(format!("digest send failed: {err}"));
+                }
             }
         }
     }
@@ -707,6 +782,8 @@ async fn execute_mail_task(
     references: Vec<String>,
     egress: &dyn MailEgressTransport,
     state: &mut wcx_core::AgentMailState,
+    global_memory: Option<&GlobalMemoryStore>,
+    now_ms: i64,
     report: &mut DaemonCycleReport,
     provider_override: Option<ProviderFactoryOverride<'_>>,
 ) {
@@ -847,8 +924,23 @@ async fn execute_mail_task(
         },
     });
     report.mail_commands_executed += 1;
+    if let Some(gm) = global_memory {
+        let ep_title = if origin_subject.trim().is_empty() {
+            "Agent Mail Task"
+        } else {
+            origin_subject.trim()
+        };
+        let _ = gm.record_episodic(
+            &format!("邮件任务「{ep_title}」执行状态：{}（暂存草稿 {} 份）", result.stop_reason, staged_draft_ids.len()),
+            14,
+            now_ms,
+        );
+    }
 
     let first_draft_id = staged_draft_ids.first().cloned();
+    for did in &staged_draft_ids {
+        state.bind_draft_workspace(did, workspace);
+    }
     let mut body_lines = vec![result.final_text.trim().to_string()];
     if !staged_draft_ids.is_empty() {
         body_lines.push(String::new());
@@ -990,6 +1082,40 @@ fn sync_and_arm_background_goals(
     Ok(ordered_workspaces)
 }
 
+fn is_wake_action_reversible(objective: &str, tools_used: &[String], staged_drafts: usize) -> bool {
+    if staged_drafts > 0 {
+        return false;
+    }
+    let lower = objective.to_ascii_lowercase();
+    let has_irreversible_cue = [
+        "send ",
+        "send mail",
+        "send email",
+        "publish",
+        "deploy",
+        "delete",
+        "remove ",
+        "transfer",
+        "pay ",
+        "payment",
+        "发送",
+        "发邮件",
+        "发布",
+        "删除",
+        "转账",
+        "付款",
+        "支付",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw) || objective.contains(kw));
+    if has_irreversible_cue {
+        return false;
+    }
+    !tools_used
+        .iter()
+        .any(|t| matches!(t.as_str(), "stage_draft" | "shell" | "apply_patch"))
+}
+
 async fn execute_planned_wake(
     app_server: &Arc<AppServer<JsonThreadStore>>,
     args: &Args,
@@ -1065,9 +1191,32 @@ async fn execute_planned_wake(
     };
 
     let round = goal.goal.rounds_started;
+    let pre_category = match &agent.tools.ctx.personal_profile {
+        Some(p) => TaskCategory::classify_with_lexicon(
+            &goal.goal.objective,
+            &[],
+            true,
+            &p.pa_category_lexicon,
+        ),
+        None => TaskCategory::classify(&goal.goal.objective, &[], true),
+    };
+    let pre_posture = evaluate_delivery_posture_for_workspace(
+        &workspace,
+        pre_category,
+        is_wake_action_reversible(&goal.goal.objective, &[], 0),
+        &cfg.feedback_memory,
+        None,
+    );
+    let wake_prompt = if pre_posture.effective_posture == DeliveryPosture::L0Digest {
+        format!(
+            "{prompt}\n\n[DeliveryPosture: L0Digest — high dismissal category; produce a silent digest summary only and do not stage proactive cards.]"
+        )
+    } else {
+        prompt
+    };
     let result = agent
         .run_triggered_goal_round(
-            json!(prompt),
+            json!(wake_prompt),
             None,
             goal.goal.id.clone(),
             goal.goal.revision,
@@ -1077,6 +1226,27 @@ async fn execute_planned_wake(
         .await;
 
     let staged_drafts = agent.tools.ctx.staged_receipts.borrow().len();
+    let wake_category = match &agent.tools.ctx.personal_profile {
+        Some(p) => TaskCategory::classify_with_lexicon(
+            &goal.goal.objective,
+            &result.tools_used,
+            staged_drafts > 0,
+            &p.pa_category_lexicon,
+        ),
+        None => TaskCategory::classify(
+            &goal.goal.objective,
+            &result.tools_used,
+            staged_drafts > 0,
+        ),
+    };
+    let reversible = is_wake_action_reversible(&goal.goal.objective, &result.tools_used, staged_drafts);
+    let posture = evaluate_delivery_posture_for_workspace(
+        &workspace,
+        wake_category,
+        reversible,
+        &cfg.feedback_memory,
+        None,
+    );
     let round_estimated_cost = agent.estimated_cost(&result);
     let prompt_tokens = result.usage.get("prompt_tokens").copied().unwrap_or(0);
     let completion_tokens = result.usage.get("completion_tokens").copied().unwrap_or(0);
@@ -1096,6 +1266,9 @@ async fn execute_planned_wake(
             final_text: result.final_text,
             prompt_tokens,
             completion_tokens,
+            recommended_posture: posture.recommended_posture.as_str().to_string(),
+            effective_posture: posture.effective_posture.as_str().to_string(),
+            posture_shadow_only: posture.shadow_only,
         });
         return;
     }
@@ -1162,6 +1335,9 @@ async fn execute_planned_wake(
         final_text: result.final_text,
         prompt_tokens,
         completion_tokens,
+        recommended_posture: posture.recommended_posture.as_str().to_string(),
+        effective_posture: posture.effective_posture.as_str().to_string(),
+        posture_shadow_only: posture.shadow_only,
     });
 }
 
@@ -1212,14 +1388,24 @@ async fn build_daemon_agent(
         discover_codex_hooks(&cfg.workspace)
             .map_err(|error| format!("failed to load workspace hooks: {error}"))?,
     );
-    let sources = RuntimeContextSources::new(
+    let global_dir = default_global_watchcat_dir();
+    let personal_profile = Rc::new(load_personal_profile(&global_dir));
+    let global_memory = GlobalMemoryStore::open(global_memory_db_path(&global_dir))
+        .ok()
+        .map(Rc::new);
+
+    let mut sources = RuntimeContextSources::new(
         load_workspace_instructions(&cfg.workspace, 16_000),
         discover_skills(&cfg.workspace),
         plan_note,
     )
     .with_memory(memory)
+    .with_personal_profile(personal_profile)
     .with_hooks(hooks)
     .with_genome(genome);
+    if let Some(gm) = global_memory {
+        sources = sources.with_global_memory(gm);
+    }
 
     let mut runtime = ConfiguredHarnessRuntime::new(
         cfg.clone(),
@@ -1444,13 +1630,15 @@ pub(crate) fn format_daemon_cycle_report(report: &DaemonCycleReport) -> String {
     }
     for wake in &report.executed_wakes {
         lines.push(format!(
-            "  wake thread={} goal={} round={} source={} digest={} status={} staged_drafts={} tokens={}+{}",
+            "  wake thread={} goal={} round={} source={} digest={} status={} posture={}({}) staged_drafts={} tokens={}+{}",
             wake.thread_id,
             wake.goal_id,
             wake.round,
             wake.trigger_source,
             wake.event_digest,
             wake.stop_reason,
+            wake.effective_posture,
+            if wake.posture_shadow_only { "shadow" } else { "live" },
             wake.staged_drafts,
             wake.prompt_tokens,
             wake.completion_tokens,

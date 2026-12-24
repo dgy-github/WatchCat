@@ -1391,9 +1391,19 @@ async fn build_agent(
     };
     let mut hooks = cfg.hooks.clone();
     hooks.extend(discover_codex_hooks(&cfg.workspace)?);
-    let sources = RuntimeContextSources::new(instructions, skills, plan_note)
+    let global_dir = wcx_core::default_global_watchcat_dir();
+    let personal_profile = Rc::new(wcx_core::load_personal_profile(&global_dir));
+    let global_memory =
+        wcx_core::GlobalMemoryStore::open(wcx_core::global_memory_db_path(&global_dir))
+            .ok()
+            .map(Rc::new);
+    let mut sources = RuntimeContextSources::new(instructions, skills, plan_note)
         .with_memory(memory)
+        .with_personal_profile(personal_profile)
         .with_hooks(hooks);
+    if let Some(gm) = global_memory {
+        sources = sources.with_global_memory(gm);
+    }
     let bindings = RuntimeHostBindings {
         approver: Some(approver),
         questioner: Some(questioner),

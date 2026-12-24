@@ -369,13 +369,23 @@ impl HarnessAgentRunner {
         worker: Option<usize>,
     ) -> AgentCallResult {
         let model = self.model_for(tier);
-        let sources = RuntimeContextSources::new(
+        let global_dir = crate::default_global_watchcat_dir();
+        let personal_profile = Rc::new(crate::load_personal_profile(&global_dir));
+        let global_memory =
+            crate::GlobalMemoryStore::open(crate::global_memory_db_path(&global_dir))
+                .ok()
+                .map(Rc::new);
+        let mut sources = RuntimeContextSources::new(
             load_workspace_instructions(workspace, 16_000),
             discover_skills(workspace),
             String::new(),
         )
         .with_memory(self.memory.clone())
+        .with_personal_profile(personal_profile)
         .with_hooks(self.cfg.hooks.clone());
+        if let Some(gm) = global_memory {
+            sources = sources.with_global_memory(gm);
+        }
         let mut runtime = ConfiguredHarnessRuntime::new(
             self.cfg.clone(),
             model.clone(),

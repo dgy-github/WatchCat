@@ -153,6 +153,11 @@ fn admission_gate_enforces_whitelist_spf_loop_and_replay_protection() {
 fn classifies_draft_decisions_and_thread_replies() {
     let mut state = AgentMailState::default();
     state.bind_draft("out-draft-1@watchcat.local", "draft-123-abcd");
+    state.bind_draft_workspace("draft-123-abcd", Path::new("D:/Projects/Alpha"));
+    assert_eq!(
+        state.workspace_for_draft("draft-123-abcd"),
+        Some(PathBuf::from("D:/Projects/Alpha"))
+    );
     state.bind_thread("out-thread-1@watchcat.local", "mail-thread-9");
 
     let approve = InboundMailMessage {

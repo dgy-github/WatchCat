@@ -150,6 +150,8 @@ pub struct AgentMailState {
     #[serde(default)]
     pub message_to_draft: BTreeMap<String, String>,
     #[serde(default)]
+    pub draft_to_workspace: BTreeMap<String, String>,
+    #[serde(default)]
     pub last_digest_digest: Option<String>,
     #[serde(default)]
     pub last_error: Option<String>,
@@ -197,6 +199,25 @@ impl AgentMailState {
             .insert(key, draft_id.trim().to_string());
         trim_btree_map(&mut self.message_to_draft, MAX_CORRELATION_MAP_ENTRIES);
     }
+
+    /// Record which workspace owns a staged `draft_id` so cross-workspace mail
+    /// replies (`[ws: alias]`) settle the draft in its originating `.wcx/inbox`.
+    pub fn bind_draft_workspace(&mut self, draft_id: &str, workspace: &Path) {
+        let key = draft_id.trim();
+        let ws = workspace.to_string_lossy();
+        if key.is_empty() || ws.trim().is_empty() {
+            return;
+        }
+        self.draft_to_workspace
+            .insert(key.to_string(), ws.to_string());
+        trim_btree_map(&mut self.draft_to_workspace, MAX_CORRELATION_MAP_ENTRIES);
+    }
+
+    pub fn workspace_for_draft(&self, draft_id: &str) -> Option<PathBuf> {
+        self.draft_to_workspace
+            .get(draft_id.trim())
+            .map(PathBuf::from)
+    }
 }
 
 fn trim_btree_map(map: &mut BTreeMap<String, String>, max_len: usize) {
@@ -222,6 +243,7 @@ pub struct PendingInboxSummary {
 #[derive(Debug, Clone, PartialEq)]
 pub struct MailDraftResolution {
     pub draft_id: String,
+    pub channel: String,
     pub title: String,
     pub status: String,
     pub followup_kind: String,
@@ -1215,6 +1237,7 @@ pub fn resolve_inbox_draft_from_mail(
 
     Ok(MailDraftResolution {
         draft_id: valid_id.to_string(),
+        channel: card.channel,
         title: card.title,
         status: card.status,
         followup_kind,

@@ -371,14 +371,24 @@ fn build_registry(
         discover_codex_hooks(&cfg.workspace)
             .map_err(|error| format!("Codex 插件 Hooks 加载失败: {error}"))?,
     );
-    let sources = RuntimeContextSources::new(
+    let global_dir = wcx_core::default_global_watchcat_dir();
+    let personal_profile = Rc::new(wcx_core::load_personal_profile(&global_dir));
+    let global_memory =
+        wcx_core::GlobalMemoryStore::open(wcx_core::global_memory_db_path(&global_dir))
+            .ok()
+            .map(Rc::new);
+    let mut sources = RuntimeContextSources::new(
         load_project_instructions(&cfg.workspace, 16_000),
         discover_skills(&cfg.workspace),
         plan_note,
     )
     .with_memory(memory)
+    .with_personal_profile(personal_profile)
     .with_hooks(hooks)
     .with_genome(genome);
+    if let Some(gm) = global_memory {
+        sources = sources.with_global_memory(gm);
+    }
     let runtime = ConfiguredHarnessRuntime::new(cfg.clone(), cfg.model.clone(), runtime_profile);
     let tools = runtime
         .build_tools(

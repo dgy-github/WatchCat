@@ -884,6 +884,8 @@ mod tests {
         assert_eq!(woken.newly_armed_goals, 1);
         assert_eq!(woken.executed_wakes.len(), 1);
         assert_eq!(woken.executed_wakes[0].staged_drafts, 1);
+        assert_eq!(woken.executed_wakes[0].effective_posture, "l1_staged_draft");
+        assert!(woken.executed_wakes[0].posture_shadow_only);
         assert_eq!(woken.failed_wakes, 0);
 
         let _ = std::fs::remove_dir_all(root);
@@ -1049,6 +1051,163 @@ mod tests {
         )
         .unwrap();
         assert_eq!(saved["status"], "accepted");
+
+        // Verify QuietHours suppresses digest emails during quiet window and allows outside.
+        let qh = wcx_core::QuietHours {
+            start_hour_utc: 8,
+            end_hour_utc: 12,
+        };
+        assert!(qh.is_quiet_at(1_798_017_300_000)); // 2026-12-23 09:15 UTC
+        assert!(!qh.is_quiet_at(1_798_017_300_000 + 6 * 3_600_000)); // 15:15 UTC
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn daemon_agent_mail_cross_workspace_draft_and_quiet_hours_work() {
+        use std::cell::RefCell;
+        use std::sync::atomic::AtomicBool;
+        use std::sync::Mutex;
+        use wcx_config::AgentMailConfig;
+        use wcx_core::{
+            InboundMailMessage, LocalOnlyFeedTransport, MailEgressTransport, MailIngressTransport,
+            OutboundMailReport,
+        };
+
+        struct MockIngress(Mutex<Vec<InboundMailMessage>>);
+        impl MailIngressTransport for MockIngress {
+            fn fetch_since_uid(&self, last_uid: u64) -> Result<Vec<InboundMailMessage>, String> {
+                Ok(self
+                    .0
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|m| m.uid > last_uid)
+                    .cloned()
+                    .collect())
+            }
+        }
+        struct MockEgress(Mutex<Vec<(String, OutboundMailReport)>>);
+        impl MailEgressTransport for MockEgress {
+            fn send_report(&self, report: &OutboundMailReport) -> Result<String, String> {
+                let mut sent = self.0.lock().unwrap();
+                let id = format!("xw-out-{}@watchcat.local", sent.len() + 1);
+                sent.push((id.clone(), report.clone()));
+                Ok(id)
+            }
+        }
+
+        let root = std::env::temp_dir().join(format!(
+            "wcx-daemon-mail-xw-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let ws_main = root.join("main");
+        let ws_other = root.join("other");
+        std::fs::create_dir_all(&ws_main).unwrap();
+        std::fs::create_dir_all(&ws_other).unwrap();
+        let store_path = root.join("threads.json");
+        let daemon_server =
+            Arc::new(AppServer::new(Arc::new(JsonThreadStore::open(&store_path).unwrap()), || 1_798_017_300_000));
+        let daemon_args = parse_args(&[
+            "wcx".into(),
+            "--daemon".into(),
+            "--daemon-once".into(),
+            "--workspace".into(),
+            ws_main.to_string_lossy().into_owned(),
+        ])
+        .unwrap();
+        let mail_cfg = AgentMailConfig {
+            enabled: true,
+            preset: "qq".into(),
+            username: "watchcat-agent@qq.com".into(),
+            allowed_senders: vec!["owner@qq.com".into()],
+            require_spf_dkim: true,
+            ..Default::default()
+        };
+        let ingress = MockIngress(Mutex::new(vec![InboundMailMessage {
+            uid: 10,
+            message_id: "xw-10@qq.com".into(),
+            in_reply_to: None,
+            references: Vec::new(),
+            from: "owner@qq.com".into(),
+            subject: format!("[ws: {}] 整理跨工作区草稿", ws_other.display()),
+            text_body: "起草一份文档".into(),
+            attachments: Vec::new(),
+            auth_results: Some("spf=pass".into()),
+            auto_submitted: false,
+            received_at_ms: 1_798_017_300_000,
+        }]));
+        let egress = MockEgress(Mutex::new(Vec::new()));
+        let make_provider = |_cfg: &wcx_config::Config| -> Box<dyn wcx_core::Provider> {
+            Box::new(MockDaemonPatrolProvider {
+                calls: RefCell::new(0),
+                saw_mutating_tool: Arc::new(AtomicBool::new(false)),
+                saw_stage_draft: Arc::new(AtomicBool::new(false)),
+                stage_title: "跨工作区草稿".into(),
+            })
+        };
+
+        let c1 = crate::daemon::run_daemon_cycle_with_mail(
+            &daemon_server,
+            &daemon_args,
+            Some(&ws_main),
+            Some(&ws_main),
+            &LocalOnlyFeedTransport,
+            Some((&mail_cfg, &ingress, &egress)),
+            1_798_017_305_000,
+            Some(&make_provider),
+        )
+        .await
+        .unwrap();
+        assert_eq!(c1.mail_commands_executed, 1);
+        let (out_id, first) = egress.0.lock().unwrap()[0].clone();
+        let draft_id = first.draft_id_tag.expect("draft staged in ws_other");
+        assert!(ws_other.join(".wcx").join("inbox").join(format!("{draft_id}.json")).is_file());
+        assert!(!ws_main.join(".wcx").join("inbox").join(format!("{draft_id}.json")).is_file());
+
+        // Reply "同意" resolves the draft inside ws_other (not ws_main).
+        ingress.0.lock().unwrap().push(InboundMailMessage {
+            uid: 11,
+            message_id: "xw-11@qq.com".into(),
+            in_reply_to: Some(out_id),
+            references: Vec::new(),
+            from: "owner@qq.com".into(),
+            subject: "Re: 整理跨工作区草稿".into(),
+            text_body: "同意".into(),
+            attachments: Vec::new(),
+            auth_results: Some("dkim=pass".into()),
+            auto_submitted: false,
+            received_at_ms: 1_798_017_340_000,
+        });
+        let c2 = crate::daemon::run_daemon_cycle_with_mail(
+            &daemon_server,
+            &daemon_args,
+            Some(&ws_main),
+            Some(&ws_main),
+            &LocalOnlyFeedTransport,
+            Some((&mail_cfg, &ingress, &egress)),
+            1_798_017_345_000,
+            Some(&make_provider),
+        )
+        .await
+        .unwrap();
+        assert_eq!(c2.mail_drafts_resolved, 1);
+        let saved: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(ws_other.join(".wcx").join("inbox").join(format!("{draft_id}.json"))).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(saved["status"], "accepted");
+
+        // Verify QuietHours suppresses digest emails during quiet window and allows outside.
+        let qh = wcx_core::QuietHours {
+            start_hour_utc: 8,
+            end_hour_utc: 12,
+        };
+        assert!(qh.is_quiet_at(1_798_017_300_000)); // 2026-12-23 09:15 UTC
+        assert!(!qh.is_quiet_at(1_798_017_300_000 + 6 * 3_600_000)); // 15:15 UTC
 
         let _ = std::fs::remove_dir_all(root);
     }
