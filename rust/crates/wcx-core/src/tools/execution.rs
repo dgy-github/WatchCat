@@ -241,7 +241,7 @@ impl ToolRegistry {
         match self.get(name) {
             Some(tool) => {
                 if self.is_unattended_trigger_wake()
-                    && !Self::allowed_in_unattended_wake(tool.as_ref())
+                    && !Self::allowed_in_unattended_wake(tool)
                 {
                     return format!(
                         "Error: tool '{name}' is blocked during unattended background trigger wake; use read-only tools or stage_draft."

@@ -773,7 +773,7 @@ impl ToolRegistry {
             !unattended
                 || self
                     .get(name)
-                    .is_some_and(|t| Self::allowed_in_unattended_wake(t.as_ref()))
+                    .is_some_and(Self::allowed_in_unattended_wake)
         };
         for name in ALWAYS_VISIBLE_TOOLS {
             if self.by_name.contains_key(*name) && is_allowed_name(name) {
