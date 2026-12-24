@@ -50,15 +50,60 @@ jobs:
         shell: pwsh
         run: |
           $log = Join-Path $env:RUNNER_TEMP "rust-workspace-test.log"
-          cargo test --manifest-path rust/Cargo.toml --workspace 2>&1 | Tee-Object -FilePath $log
+          cargo test --manifest-path rust/Cargo.toml --workspace --no-fail-fast 2>&1 | Tee-Object -FilePath $log
           $rc = $LASTEXITCODE
           if ($rc -ne 0) {
-            Select-String -Path $log -Pattern 'error\[|--> |error:|panicked at|FAILED|test result:|undefined|not found' |
-              Select-Object -First 80 |
-              ForEach-Object {
-                $msg = ($_.Line -replace '%','%25' -replace '\r','' -replace '\n','%0A')
-                Write-Host "::error::$msg"
+            $lines = Get-Content -Path $log | ForEach-Object { $_ -replace "`e\[[0-9;]*[a-zA-Z]", '' }
+            $blocks = [System.Collections.Generic.List[string]]::new()
+
+            # 1. Capture `---- <test> stdout ----` panic blocks (up to 6 blocks, 20 lines each)
+            for ($i = 0; $i -lt $lines.Count; $i++) {
+              if ($lines[$i] -cmatch '^---- .+ stdout ----$') {
+                $chunk = [System.Collections.Generic.List[string]]::new()
+                $chunk.Add($lines[$i])
+                for ($j = $i + 1; $j -lt [Math]::Min($lines.Count, $i + 20); $j++) {
+                  if ($lines[$j] -cmatch '^(---- .+ stdout ----|failures:|test result:)$') { break }
+                  $chunk.Add($lines[$j])
+                }
+                $blocks.Add(($chunk -join "`n").Trim())
+                if ($blocks.Count -ge 6) { break }
               }
+            }
+
+            # 2. Capture failing test lines & FAILED summaries (strictly case-sensitive)
+            $failedSummary = $lines | Where-Object {
+              $_ -cmatch '^test .+ \.\.\. FAILED$' -or $_ -cmatch '^test result: FAILED'
+            } | Select-Object -First 30
+            if ($failedSummary) {
+              $blocks.Add(($failedSummary -join "`n"))
+            }
+
+            # 3. Capture compiler errors (strictly `^error(\[|:)` plus immediate location lines)
+            $errLines = [System.Collections.Generic.List[string]]::new()
+            for ($i = 0; $i -lt $lines.Count; $i++) {
+              if ($lines[$i] -cmatch '^error(\[|:)') {
+                $errLines.Add($lines[$i])
+                for ($j = $i + 1; $j -lt [Math]::Min($lines.Count, $i + 4); $j++) {
+                  if ($lines[$j] -cmatch '^\s*(-->|\||=)') { $errLines.Add($lines[$j]) }
+                }
+                if ($errLines.Count -ge 30) { break }
+              }
+            }
+            if ($errLines.Count -gt 0) {
+              $blocks.Add(($errLines -join "`n"))
+            }
+
+            # 4. Fallback: tail 30 non-empty lines if nothing above matched
+            if ($blocks.Count -eq 0) {
+              $tail = $lines | Where-Object { $_.Trim().Length -gt 0 } | Select-Object -Last 30
+              if ($tail) { $blocks.Add(($tail -join "`n")) }
+            }
+
+            $blocks | Select-Object -First 8 | ForEach-Object {
+              $text = if ($_.Length -gt 1800) { $_.Substring(0, 1800) + '...' } else { $_ }
+              $msg = ($text -replace '%','%25' -replace '\r','' -replace "`n",'%0A')
+              Write-Host "::error::$msg"
+            }
           }
           exit $rc
 
@@ -88,12 +133,57 @@ jobs:
           cargo test --manifest-path rust/gui/src-tauri/Cargo.toml 2>&1 | Tee-Object -FilePath $log
           $rc = $LASTEXITCODE
           if ($rc -ne 0) {
-            Select-String -Path $log -Pattern 'error\[|--> |error:|panicked at|FAILED|test result:|undefined|not found' |
-              Select-Object -First 80 |
-              ForEach-Object {
-                $msg = ($_.Line -replace '%','%25' -replace '\r','' -replace '\n','%0A')
-                Write-Host "::error::$msg"
+            $lines = Get-Content -Path $log | ForEach-Object { $_ -replace "`e\[[0-9;]*[a-zA-Z]", '' }
+            $blocks = [System.Collections.Generic.List[string]]::new()
+
+            # 1. Capture `---- <test> stdout ----` panic blocks (up to 6 blocks, 20 lines each)
+            for ($i = 0; $i -lt $lines.Count; $i++) {
+              if ($lines[$i] -cmatch '^---- .+ stdout ----$') {
+                $chunk = [System.Collections.Generic.List[string]]::new()
+                $chunk.Add($lines[$i])
+                for ($j = $i + 1; $j -lt [Math]::Min($lines.Count, $i + 20); $j++) {
+                  if ($lines[$j] -cmatch '^(---- .+ stdout ----|failures:|test result:)$') { break }
+                  $chunk.Add($lines[$j])
+                }
+                $blocks.Add(($chunk -join "`n").Trim())
+                if ($blocks.Count -ge 6) { break }
               }
+            }
+
+            # 2. Capture failing test lines & FAILED summaries (strictly case-sensitive)
+            $failedSummary = $lines | Where-Object {
+              $_ -cmatch '^test .+ \.\.\. FAILED$' -or $_ -cmatch '^test result: FAILED'
+            } | Select-Object -First 30
+            if ($failedSummary) {
+              $blocks.Add(($failedSummary -join "`n"))
+            }
+
+            # 3. Capture compiler errors (strictly `^error(\[|:)` plus immediate location lines)
+            $errLines = [System.Collections.Generic.List[string]]::new()
+            for ($i = 0; $i -lt $lines.Count; $i++) {
+              if ($lines[$i] -cmatch '^error(\[|:)') {
+                $errLines.Add($lines[$i])
+                for ($j = $i + 1; $j -lt [Math]::Min($lines.Count, $i + 4); $j++) {
+                  if ($lines[$j] -cmatch '^\s*(-->|\||=)') { $errLines.Add($lines[$j]) }
+                }
+                if ($errLines.Count -ge 30) { break }
+              }
+            }
+            if ($errLines.Count -gt 0) {
+              $blocks.Add(($errLines -join "`n"))
+            }
+
+            # 4. Fallback: tail 30 non-empty lines if nothing above matched
+            if ($blocks.Count -eq 0) {
+              $tail = $lines | Where-Object { $_.Trim().Length -gt 0 } | Select-Object -Last 30
+              if ($tail) { $blocks.Add(($tail -join "`n")) }
+            }
+
+            $blocks | Select-Object -First 8 | ForEach-Object {
+              $text = if ($_.Length -gt 1800) { $_.Substring(0, 1800) + '...' } else { $_ }
+              $msg = ($text -replace '%','%25' -replace '\r','' -replace "`n",'%0A')
+              Write-Host "::error::$msg"
+            }
           }
           exit $rc
 
