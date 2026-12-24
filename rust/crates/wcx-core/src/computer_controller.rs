@@ -1163,14 +1163,17 @@ switch ($mode) {
                 DesktopAction::Hotkey { keys, .. } => {
                     let send_keys = keys
                         .iter()
-                        .map(|k| match k.trim().to_ascii_lowercase().as_str() {
-                            "ctrl" | "control" => "^",
-                            "alt" => "%",
-                            "shift" => "+",
-                            "enter" => "{ENTER}",
-                            "tab" => "{TAB}",
-                            "esc" | "escape" => "{ESC}",
-                            other => other,
+                        .map(|k| {
+                            let lower = k.trim().to_ascii_lowercase();
+                            match lower.as_str() {
+                                "ctrl" | "control" => "^".to_string(),
+                                "alt" => "%".to_string(),
+                                "shift" => "+".to_string(),
+                                "enter" => "{ENTER}".to_string(),
+                                "tab" => "{TAB}".to_string(),
+                                "esc" | "escape" => "{ESC}".to_string(),
+                                _ => lower,
+                            }
                         })
                         .collect::<String>();
                     cmd.env("_WCX_UIA_KEYS", send_keys);

@@ -591,8 +591,8 @@ mod tests {
                     event_digest: "ev-1".into(),
                 },
             }));
-        let names: Vec<&str> = reg
-            .schemas_for_query("computer")
+        let schemas = reg.schemas_for_query("computer");
+        let names: Vec<&str> = schemas
             .iter()
             .filter_map(|s| s.pointer("/function/name").and_then(Value::as_str))
             .collect();
