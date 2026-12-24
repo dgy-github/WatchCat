@@ -145,6 +145,13 @@ impl ConfiguredHarnessRuntime {
                 }
             }
         }
+        if tools.ctx.browser_service.is_some() {
+            for tool in crate::browser_tools::browser_tools() {
+                if tools.get(tool.name()).is_none() {
+                    tools.register(tool);
+                }
+            }
+        }
         install_llm_provider_factory(&mut tools, self.cfg.clone(), self.model.clone());
         Ok(tools)
     }
@@ -215,6 +222,33 @@ impl ConfiguredHarnessRuntime {
         }
         if let Some(goal_service) = bindings.goal_service {
             context = context.with_goal_service(goal_service);
+        }
+        if self.cfg.browser.enabled {
+            let task_id = context
+                .workspace
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "default".to_string());
+            let global_dir = crate::personal_profile::default_global_watchcat_dir();
+            let policy = crate::browser_controller::BrowserPolicy::from_config(
+                &self.cfg.browser,
+                &global_dir,
+                task_id,
+            );
+            match crate::browser_controller::CdpBrowserController::new(
+                self.cfg.browser.cdp_url.clone(),
+                policy.clone(),
+            ) {
+                Ok(cdp) => {
+                    let guarded = Rc::new(crate::browser_controller::GuardedBrowserController::new(
+                        cdp, policy,
+                    ));
+                    context = context.with_browser_service(guarded);
+                }
+                Err(err) => {
+                    eprintln!("[watchcat] warning: browser controller disabled: {err}");
+                }
+            }
         }
         if let Some(grants) = bindings.grants {
             context = context.with_session_grants(grants);

@@ -13,6 +13,7 @@ pub mod agent_loop;
 pub mod agent_mail;
 pub mod agent_state;
 pub mod browser_controller;
+pub mod browser_tools;
 pub mod checkpoint;
 pub mod context_retrieval;
 pub mod context_store;
@@ -73,6 +74,9 @@ pub use browser_controller::{
     compute_dom_fingerprint, is_executable_download, BrowserAction, BrowserController,
     BrowserElementRef, BrowserGuardError, BrowserObservation, BrowserPolicy, CdpBrowserController,
     DownloadEntry, GuardedBrowserController,
+};
+pub use browser_tools::{
+    browser_tools, BrowserActTool, BrowserDownloadsTool, BrowserObserveTool, BrowserToolService,
 };
 pub use checkpoint::{CheckpointMeta, CheckpointStore, RestoreReport};
 pub use context_retrieval::{

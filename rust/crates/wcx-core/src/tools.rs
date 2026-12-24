@@ -210,6 +210,8 @@ pub struct ToolContext {
     pub personal_profile: Option<Rc<crate::personal_profile::PersonalProfile>>,
     /// Optional 3-tier global personal memory (`~/.watchcat/memory_global.sqlite`).
     pub global_memory: Option<Rc<crate::personal_profile::GlobalMemoryStore>>,
+    /// Optional guarded Browser Use (CDP) controller service.
+    pub browser_service: Option<Rc<dyn crate::browser_tools::BrowserToolService>>,
     /// Web search backend ("duckduckgo" | "tavily") and its key (for tavily).
     pub search_provider: String,
     pub search_api_key: String,
@@ -257,6 +259,7 @@ impl ToolContext {
             memory: None,
             personal_profile: None,
             global_memory: None,
+            browser_service: None,
             search_provider: "duckduckgo".to_string(),
             search_api_key: String::new(),
             tool_catalog: Rc::new(RefCell::new(Vec::new())),
@@ -372,6 +375,14 @@ impl ToolContext {
         store: Rc<crate::personal_profile::GlobalMemoryStore>,
     ) -> Self {
         self.global_memory = Some(store);
+        self
+    }
+
+    pub fn with_browser_service(
+        mut self,
+        service: Rc<dyn crate::browser_tools::BrowserToolService>,
+    ) -> Self {
+        self.browser_service = Some(service);
         self
     }
 
