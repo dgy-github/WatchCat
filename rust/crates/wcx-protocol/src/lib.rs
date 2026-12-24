@@ -350,7 +350,7 @@ pub fn evaluate_schedule_trigger(cron_or_window: &str, epoch_ms: i64) -> Option<
             let night_day = if dt.hour < 6 {
                 utc_day_string(epoch_ms - 86_400_000)
             } else {
-                day_utc
+                day_utc.clone()
             };
             Some(format!("schedule:night:{night_day}"))
         }

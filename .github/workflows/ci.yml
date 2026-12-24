@@ -53,8 +53,8 @@ jobs:
           cargo test --manifest-path rust/Cargo.toml --workspace 2>&1 | Tee-Object -FilePath $log
           $rc = $LASTEXITCODE
           if ($rc -ne 0) {
-            Select-String -Path $log -Pattern 'error\[|error:|panicked at|FAILED|test result:|undefined|not found' |
-              Select-Object -First 40 |
+            Select-String -Path $log -Pattern 'error\[|--> |error:|panicked at|FAILED|test result:|undefined|not found' |
+              Select-Object -First 80 |
               ForEach-Object {
                 $msg = ($_.Line -replace '%','%25' -replace '\r','' -replace '\n','%0A')
                 Write-Host "::error::$msg"
@@ -88,8 +88,8 @@ jobs:
           cargo test --manifest-path rust/gui/src-tauri/Cargo.toml 2>&1 | Tee-Object -FilePath $log
           $rc = $LASTEXITCODE
           if ($rc -ne 0) {
-            Select-String -Path $log -Pattern 'error\[|error:|panicked at|FAILED|test result:|undefined|not found' |
-              Select-Object -First 40 |
+            Select-String -Path $log -Pattern 'error\[|--> |error:|panicked at|FAILED|test result:|undefined|not found' |
+              Select-Object -First 80 |
               ForEach-Object {
                 $msg = ($_.Line -replace '%','%25' -replace '\r','' -replace '\n','%0A')
                 Write-Host "::error::$msg"
