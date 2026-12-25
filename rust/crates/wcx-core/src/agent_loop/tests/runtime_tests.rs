@@ -158,7 +158,7 @@ async fn registered_context_provider_is_query_scoped_and_reversible() {
 #[tokio::test]
 async fn multi_turn_dynamic_notes_keep_system_and_history_prefix_byte_stable() {
     let ws = tmpdir("kv_cache_prefix_stability");
-    let mut store = MemoryStore::new(ws.join(".wcx").join("memory"));
+    let store = crate::memory::MemoryStore::new(ws.join(".wcx").join("memory"));
     store
         .remember("Windows builds use GNU target", &["build".into()], 1)
         .unwrap();
