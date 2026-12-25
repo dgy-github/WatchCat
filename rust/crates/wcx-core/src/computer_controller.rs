@@ -47,6 +47,14 @@ pub struct UiaElementRef {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DesktopWindowSummary {
+    pub hwnd: u64,
+    pub process_name: String,
+    pub window_title: String,
+    pub minimized: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DesktopObservation {
     pub observation_id: String,
     pub foreground_hwnd: u64,
@@ -64,6 +72,9 @@ pub struct DesktopObservation {
 pub enum DesktopAction {
     FocusWindow {
         hwnd: u64,
+    },
+    LaunchApp {
+        app_name: String,
     },
     InvokeRef {
         expected_observation_id: String,
@@ -98,7 +109,7 @@ pub enum DesktopAction {
 impl DesktopAction {
     pub fn expected_observation_id(&self) -> Option<&str> {
         match self {
-            Self::FocusWindow { .. } => None,
+            Self::FocusWindow { .. } | Self::LaunchApp { .. } => None,
             Self::InvokeRef {
                 expected_observation_id,
                 ..
@@ -125,6 +136,7 @@ impl DesktopAction {
     pub fn expected_hwnd(&self) -> Option<u64> {
         match self {
             Self::FocusWindow { hwnd } => Some(*hwnd),
+            Self::LaunchApp { .. } => None,
             Self::InvokeRef { expected_hwnd, .. }
             | Self::SetTextRef { expected_hwnd, .. }
             | Self::ClickPoint { expected_hwnd, .. }
@@ -136,6 +148,7 @@ impl DesktopAction {
     pub fn kind_name(&self) -> &'static str {
         match self {
             Self::FocusWindow { .. } => "focus_window",
+            Self::LaunchApp { .. } => "launch_app",
             Self::InvokeRef { .. } => "invoke_ref",
             Self::SetTextRef { .. } => "set_text_ref",
             Self::ClickPoint { .. } => "click_point",
@@ -444,6 +457,34 @@ impl ComputerPolicy {
         Ok(())
     }
 
+    /// Validate a `launch_app` target strictly against `allowed_processes` and
+    /// safe-name rules (fail-closed when `allowed_processes` is empty).
+    pub fn check_launch_app_allowed(&self, app_name: &str) -> Result<String, String> {
+        let trimmed = app_name.trim();
+        if trimmed.is_empty() {
+            return Err("app_name must not be empty".to_string());
+        }
+        if trimmed.contains('/')
+            || trimmed.contains('\\')
+            || trimmed.contains("..")
+            || trimmed.chars().any(|c| {
+                matches!(
+                    c,
+                    '&' | '|' | ';' | '`' | '$' | '<' | '>' | '"' | '\'' | '\n' | '\r' | '\0'
+                )
+            })
+        {
+            return Err(format!("unsafe characters in app_name '{trimmed}'"));
+        }
+        if self.allowed_processes.is_empty() {
+            return Err(
+                "launch_app requires a non-empty computer.allowed_processes whitelist".to_string(),
+            );
+        }
+        self.check_window_allowed(trimmed, "")?;
+        Ok(normalize_proc_name(trimmed))
+    }
+
     pub fn check_hotkey_allowed(keys: &[String]) -> Result<(), String> {
         if keys.is_empty() {
             return Err("hotkey must specify at least one key".to_string());
@@ -490,6 +531,45 @@ fn normalize_proc_name(raw: &str) -> String {
         .unwrap_or(raw)
         .to_ascii_lowercase();
     base.strip_suffix(".exe").unwrap_or(&base).to_string()
+}
+
+/// Find the best matching window by `process_name` (exact or substring, `.exe`-insensitive)
+/// and/or `window_title_contains` (case-insensitive substring). Prefers non-minimized windows.
+pub fn find_matching_window<'a>(
+    windows: &'a [DesktopWindowSummary],
+    process_name: Option<&str>,
+    window_title_contains: Option<&str>,
+) -> Option<&'a DesktopWindowSummary> {
+    let proc_filter = process_name
+        .map(normalize_proc_name)
+        .filter(|s| !s.is_empty());
+    let title_filter = window_title_contains
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty());
+    if proc_filter.is_none() && title_filter.is_none() {
+        return None;
+    }
+
+    let matches = |w: &&DesktopWindowSummary| -> bool {
+        if let Some(ref pf) = proc_filter {
+            let wp = normalize_proc_name(&w.process_name);
+            if wp != *pf && !wp.contains(pf.as_str()) {
+                return false;
+            }
+        }
+        if let Some(ref tf) = title_filter {
+            if !w.window_title.to_lowercase().contains(tf.as_str()) {
+                return false;
+            }
+        }
+        true
+    };
+
+    windows
+        .iter()
+        .filter(matches)
+        .find(|w| !w.minimized)
+        .or_else(|| windows.iter().find(matches))
 }
 
 pub fn compute_uia_tree_digest(
@@ -599,6 +679,9 @@ impl PhysicalInputMonitor for Win32PhysicalInputMonitor {
 pub trait ComputerController {
     async fn observe(&self, target_hwnd: Option<u64>) -> Result<DesktopObservation, String>;
     async fn execute(&self, action: DesktopAction) -> Result<DesktopObservation, String>;
+    fn list_windows(&self) -> Result<Vec<DesktopWindowSummary>, String> {
+        Ok(Vec::new())
+    }
 }
 
 pub struct GuardedComputerController<C: ComputerController, M: PhysicalInputMonitor> {
@@ -632,6 +715,10 @@ impl<C: ComputerController, M: PhysicalInputMonitor> GuardedComputerController<C
 
     pub fn needs_reconciliation(&self) -> bool {
         self.pending_reconciliation.get()
+    }
+
+    pub fn list_windows_guarded(&self) -> Result<Vec<DesktopWindowSummary>, String> {
+        self.inner.list_windows()
     }
 
     fn check_human_preemption(&self) -> Result<InputActivitySnapshot, ComputerGuardError> {
@@ -713,6 +800,28 @@ impl<C: ComputerController, M: PhysicalInputMonitor> GuardedComputerController<C
                         reason,
                     }
                 })?;
+            }
+            DesktopAction::LaunchApp { app_name } => {
+                self.policy.check_launch_app_allowed(app_name).map_err(|reason| {
+                    ComputerGuardError::ProtectedWindowBlocked {
+                        process_name: app_name.clone(),
+                        window_title: String::new(),
+                        reason,
+                    }
+                })?;
+            }
+            DesktopAction::FocusWindow { hwnd } => {
+                if let Ok(windows) = self.inner.list_windows() {
+                    if let Some(w) = windows.into_iter().find(|w| w.hwnd == *hwnd) {
+                        self.policy
+                            .check_window_allowed(&w.process_name, &w.window_title)
+                            .map_err(|reason| ComputerGuardError::ProtectedWindowBlocked {
+                                process_name: w.process_name,
+                                window_title: w.window_title,
+                                reason,
+                            })?;
+                    }
+                }
             }
             _ => {}
         }
@@ -919,7 +1028,9 @@ impl WindowsComputerController {
     }
 
     #[cfg(windows)]
-    fn foreground_window_info(&self) -> Result<(u64, String, String), String> {
+    fn window_info_for_hwnd(
+        hwnd: windows_sys::Win32::Foundation::HWND,
+    ) -> Option<(u64, String, String, bool)> {
         use std::ffi::OsString;
         use std::os::windows::ffi::OsStringExt;
         use windows_sys::Win32::Foundation::CloseHandle;
@@ -927,13 +1038,12 @@ impl WindowsComputerController {
             OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
         };
         use windows_sys::Win32::UI::WindowsAndMessaging::{
-            GetForegroundWindow, GetWindowTextW, GetWindowThreadProcessId,
+            GetWindowTextW, GetWindowThreadProcessId, IsIconic,
         };
 
         unsafe {
-            let hwnd = GetForegroundWindow();
             if hwnd.is_null() {
-                return Err("no foreground window found".to_string());
+                return None;
             }
             let mut title_buf = [0u16; 512];
             let title_len = GetWindowTextW(hwnd, title_buf.as_mut_ptr(), title_buf.len() as i32);
@@ -967,8 +1077,79 @@ impl WindowsComputerController {
                     CloseHandle(handle);
                 }
             }
-            Ok((hwnd as usize as u64, proc_name, title))
+            let minimized = IsIconic(hwnd) != 0;
+            Some((hwnd as usize as u64, proc_name, title, minimized))
         }
+    }
+
+    #[cfg(windows)]
+    fn foreground_window_info(&self) -> Result<(u64, String, String), String> {
+        use windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+
+        unsafe {
+            let hwnd = GetForegroundWindow();
+            let Some((h, proc_name, title, _)) = Self::window_info_for_hwnd(hwnd) else {
+                return Err("no foreground window found".to_string());
+            };
+            Ok((h, proc_name, title))
+        }
+    }
+
+    #[cfg(windows)]
+    async fn focus_hwnd_and_observe(&self, hwnd: u64) -> Result<DesktopObservation, String> {
+        let script = r#"
+Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+public static class WcxFocus {
+  [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hWnd);
+  [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+  [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+  [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);
+  [DllImport("user32.dll")] public static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
+  [DllImport("user32.dll")] public static extern bool BringWindowToTop(IntPtr hWnd);
+  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
+}
+"@
+$hwnd = [IntPtr]::new([int64]$env:_WCX_UIA_HWND)
+$cmd = if ([WcxFocus]::IsIconic($hwnd)) { 9 } else { 5 }
+[void][WcxFocus]::ShowWindow($hwnd, $cmd)
+$fg = [WcxFocus]::GetForegroundWindow()
+$fgPid = [uint32]0
+$tgtPid = [uint32]0
+$fgTid = [WcxFocus]::GetWindowThreadProcessId($fg, [ref]$fgPid)
+$tgtTid = [WcxFocus]::GetWindowThreadProcessId($hwnd, [ref]$tgtPid)
+if ($fgTid -ne 0 -and $tgtTid -ne 0 -and $fgTid -ne $tgtTid) {
+  [void][WcxFocus]::AttachThreadInput($fgTid, $tgtTid, $true)
+  [void][WcxFocus]::BringWindowToTop($hwnd)
+  [void][WcxFocus]::SetForegroundWindow($hwnd)
+  [void][WcxFocus]::AttachThreadInput($fgTid, $tgtTid, $false)
+} else {
+  [void][WcxFocus]::BringWindowToTop($hwnd)
+  [void][WcxFocus]::SetForegroundWindow($hwnd)
+}
+Start-Sleep -Milliseconds 350
+"#;
+        let out = tokio::process::Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-Command",
+                script,
+            ])
+            .env("_WCX_UIA_HWND", hwnd.to_string())
+            .output()
+            .await
+            .map_err(|err| format!("failed to run focus_window bridge: {err}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "UIA action 'focus_window' failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+        self.observe(Some(hwnd)).await
     }
 
     #[cfg(windows)]
@@ -1069,14 +1250,76 @@ $items | ConvertTo-Json -Compress -Depth 3
 
 #[async_trait(?Send)]
 impl ComputerController for WindowsComputerController {
-    async fn observe(&self, _target_hwnd: Option<u64>) -> Result<DesktopObservation, String> {
+    fn list_windows(&self) -> Result<Vec<DesktopWindowSummary>, String> {
         #[cfg(windows)]
         {
-            let (hwnd, proc_name, title) = self.foreground_window_info()?;
+            use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM};
+            use windows_sys::Win32::UI::WindowsAndMessaging::{EnumWindows, IsWindowVisible};
+
+            unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+                unsafe {
+                    if IsWindowVisible(hwnd) == 0 {
+                        return 1;
+                    }
+                    let windows = &mut *(lparam as *mut Vec<DesktopWindowSummary>);
+                    if windows.len() >= 60 {
+                        return 0;
+                    }
+                    if let Some((h, process_name, window_title, minimized)) =
+                        WindowsComputerController::window_info_for_hwnd(hwnd)
+                    {
+                        if !window_title.trim().is_empty() {
+                            windows.push(DesktopWindowSummary {
+                                hwnd: h,
+                                process_name,
+                                window_title,
+                                minimized,
+                            });
+                        }
+                    }
+                    1
+                }
+            }
+
+            let mut windows: Vec<DesktopWindowSummary> = Vec::new();
+            unsafe {
+                EnumWindows(
+                    Some(enum_cb),
+                    (&mut windows as *mut Vec<DesktopWindowSummary>) as LPARAM,
+                );
+            }
+            Ok(windows)
+        }
+        #[cfg(not(windows))]
+        {
+            Ok(Vec::new())
+        }
+    }
+
+    async fn observe(&self, target_hwnd: Option<u64>) -> Result<DesktopObservation, String> {
+        #[cfg(windows)]
+        {
+            let (hwnd, proc_name, title) = if let Some(h) = target_hwnd.filter(|&v| v != 0) {
+                use windows_sys::Win32::Foundation::HWND;
+                use windows_sys::Win32::UI::WindowsAndMessaging::IsWindow;
+                let win = (h as usize) as HWND;
+                let valid = unsafe { IsWindow(win) != 0 };
+                if !valid {
+                    return Err(format!("target window hwnd={h} does not exist"));
+                }
+                let Some((resolved_h, proc_name, title, _)) = Self::window_info_for_hwnd(win)
+                else {
+                    return Err(format!("failed to read window info for hwnd={h}"));
+                };
+                (resolved_h, proc_name, title)
+            } else {
+                self.foreground_window_info()?
+            };
             self.capture_uia_and_screenshot(hwnd, proc_name, title).await
         }
         #[cfg(not(windows))]
         {
+            let _ = target_hwnd;
             Err("WindowsComputerController is only supported on Windows".to_string())
         }
     }
@@ -1084,6 +1327,56 @@ impl ComputerController for WindowsComputerController {
     async fn execute(&self, action: DesktopAction) -> Result<DesktopObservation, String> {
         #[cfg(windows)]
         {
+            if let DesktopAction::FocusWindow { hwnd } = &action {
+                return self.focus_hwnd_and_observe(*hwnd).await;
+            }
+            if let DesktopAction::LaunchApp { app_name } = &action {
+                if let Ok(windows) = self.list_windows() {
+                    if let Some(matched) = find_matching_window(&windows, Some(app_name), None) {
+                        return self.focus_hwnd_and_observe(matched.hwnd).await;
+                    }
+                }
+                let script = r#"
+$app = $env:_WCX_APP_NAME
+$base = [System.IO.Path]::GetFileNameWithoutExtension($app)
+$baseLower = $base.ToLowerInvariant()
+if ($baseLower -eq "ms-teams" -or $baseLower -eq "teams") {
+  Start-Process "msteams:"
+} else {
+  $proc = Get-Process -Name $base -ErrorAction SilentlyContinue | Where-Object { $_.MainModule -and $_.MainModule.FileName } | Select-Object -First 1
+  if ($proc) {
+    Start-Process $proc.MainModule.FileName
+  } else {
+    Start-Process $app
+  }
+}
+Start-Sleep -Milliseconds 800
+"#;
+                let out = tokio::process::Command::new("powershell.exe")
+                    .args([
+                        "-NoProfile",
+                        "-NonInteractive",
+                        "-ExecutionPolicy",
+                        "Bypass",
+                        "-Command",
+                        script,
+                    ])
+                    .env("_WCX_APP_NAME", app_name)
+                    .output()
+                    .await
+                    .map_err(|err| format!("failed to run launch_app bridge: {err}"))?;
+                if !out.status.success() {
+                    return Err(format!(
+                        "UIA action 'launch_app' failed: {}",
+                        String::from_utf8_lossy(&out.stderr).trim()
+                    ));
+                }
+                let target_hwnd = self
+                    .list_windows()
+                    .ok()
+                    .and_then(|wins| find_matching_window(&wins, Some(app_name), None).map(|w| w.hwnd));
+                return self.observe(target_hwnd).await;
+            }
             let mode = action.kind_name();
             let mut cmd = tokio::process::Command::new("powershell.exe");
             let script = r#"
@@ -1181,7 +1474,7 @@ switch ($mode) {
                 DesktopAction::Scroll { delta_y, .. } => {
                     cmd.env("_WCX_UIA_DELTA_Y", delta_y.to_string());
                 }
-                DesktopAction::FocusWindow { .. } => {}
+                DesktopAction::FocusWindow { .. } | DesktopAction::LaunchApp { .. } => {}
             }
             let out = cmd
                 .output()

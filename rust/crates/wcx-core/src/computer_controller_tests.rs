@@ -313,3 +313,117 @@ async fn hotkeys_secrets_timeout_reconciliation_and_missing_evidence_are_enforce
     assert!(matches!(err, ComputerGuardError::ReconciliationRequired { .. }));
     assert!(guard.needs_reconciliation());
 }
+
+#[test]
+fn find_matching_window_prefers_non_minimized_and_matches_substring() {
+    let windows = vec![
+        DesktopWindowSummary {
+            hwnd: 10,
+            process_name: "ms-teams.exe".into(),
+            window_title: "Microsoft Teams (Minimized)".into(),
+            minimized: true,
+        },
+        DesktopWindowSummary {
+            hwnd: 20,
+            process_name: "ms-teams.exe".into(),
+            window_title: "Chat | Microsoft Teams".into(),
+            minimized: false,
+        },
+        DesktopWindowSummary {
+            hwnd: 30,
+            process_name: "Feishu.exe".into(),
+            window_title: "飞书".into(),
+            minimized: false,
+        },
+    ];
+    assert_eq!(
+        find_matching_window(&windows, Some("teams"), None).map(|w| w.hwnd),
+        Some(20)
+    );
+    assert_eq!(
+        find_matching_window(&windows, Some("MS-TEAMS.EXE"), Some("minimized")).map(|w| w.hwnd),
+        Some(10)
+    );
+    assert_eq!(
+        find_matching_window(&windows, None, Some("飞书")).map(|w| w.hwnd),
+        Some(30)
+    );
+    assert!(find_matching_window(&windows, Some("slack"), None).is_none());
+}
+
+#[test]
+fn launch_app_policy_is_fail_closed_and_blocks_unsafe_names() {
+    let tmp = tempfile::tempdir().unwrap();
+    let empty_policy = policy(tmp.path(), false, 1_000);
+    assert!(empty_policy
+        .check_launch_app_allowed("ms-teams.exe")
+        .is_err());
+
+    let mut wl_policy = policy(tmp.path(), false, 1_000);
+    wl_policy.allowed_processes = vec!["ms-teams".into(), "explorer".into()];
+    assert_eq!(
+        wl_policy.check_launch_app_allowed("ms-teams.exe").unwrap(),
+        "ms-teams"
+    );
+    assert!(wl_policy.check_launch_app_allowed("notepad.exe").is_err());
+    assert!(wl_policy.check_launch_app_allowed("powershell.exe").is_err());
+    assert!(wl_policy
+        .check_launch_app_allowed("ms-teams.exe & whoami")
+        .is_err());
+    assert!(wl_policy
+        .check_launch_app_allowed("..\\ms-teams.exe")
+        .is_err());
+}
+
+#[tokio::test]
+async fn focus_window_blocks_non_whitelisted_process() {
+    struct WindowListDesktop {
+        base: FakeDesktop,
+        windows: Vec<DesktopWindowSummary>,
+    }
+    #[async_trait(?Send)]
+    impl ComputerController for WindowListDesktop {
+        fn list_windows(&self) -> Result<Vec<DesktopWindowSummary>, String> {
+            Ok(self.windows.clone())
+        }
+        async fn observe(&self, target_hwnd: Option<u64>) -> Result<DesktopObservation, String> {
+            self.base.observe(target_hwnd).await
+        }
+        async fn execute(&self, action: DesktopAction) -> Result<DesktopObservation, String> {
+            self.base.execute(action).await
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let snap = Rc::new(Cell::new(InputActivitySnapshot {
+        last_input_tick: 1,
+        idle_ms: 5_000,
+    }));
+    let mut wl = policy(tmp.path(), false, 1_000);
+    wl.allowed_processes = vec!["ms-teams".into()];
+    let guard = GuardedComputerController::new(
+        WindowListDesktop {
+            base: FakeDesktop::new(make_desktop_obs(
+                "d1",
+                42,
+                "ms-teams.exe",
+                "Teams",
+                "h1",
+                sample_uia(),
+            )),
+            windows: vec![DesktopWindowSummary {
+                hwnd: 999,
+                process_name: "notepad.exe".into(),
+                window_title: "Notes".into(),
+                minimized: false,
+            }],
+        },
+        FakeMonitor { snap },
+        wl,
+    );
+    let err = guard
+        .execute_guarded(DesktopAction::FocusWindow { hwnd: 999 }, None)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ComputerGuardError::ProtectedWindowBlocked { .. }));
+}

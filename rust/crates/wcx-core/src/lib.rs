@@ -85,10 +85,11 @@ pub use browser_tools::{
 };
 pub use checkpoint::{CheckpointMeta, CheckpointStore, RestoreReport};
 pub use computer_controller::{
-    compute_uia_tree_digest, issue_exact_approval, ActionApprovalToken, ComputerController,
-    ComputerGuardError, ComputerPolicy, DesktopAction, DesktopActionEvidence,
-    DesktopExecutionOutcome, DesktopObservation, GuardedComputerController, InputActivitySnapshot,
-    PhysicalInputMonitor, UiaElementRef, Win32PhysicalInputMonitor, WindowsComputerController,
+    compute_uia_tree_digest, find_matching_window, issue_exact_approval, ActionApprovalToken,
+    ComputerController, ComputerGuardError, ComputerPolicy, DesktopAction, DesktopActionEvidence,
+    DesktopExecutionOutcome, DesktopObservation, DesktopWindowSummary, GuardedComputerController,
+    InputActivitySnapshot, PhysicalInputMonitor, UiaElementRef, Win32PhysicalInputMonitor,
+    WindowsComputerController,
 };
 pub use computer_tools::{
     computer_tools, ComputerActTool, ComputerObserveTool, ComputerToolService,

@@ -16,9 +16,9 @@ use async_trait::async_trait;
 use serde_json::{json, Value};
 
 use crate::computer_controller::{
-    issue_exact_approval, ActionApprovalToken, ComputerController, ComputerGuardError,
-    DesktopAction, DesktopExecutionOutcome, DesktopObservation, GuardedComputerController,
-    PhysicalInputMonitor,
+    find_matching_window, issue_exact_approval, ActionApprovalToken, ComputerController,
+    ComputerGuardError, DesktopAction, DesktopExecutionOutcome, DesktopObservation,
+    DesktopWindowSummary, GuardedComputerController, PhysicalInputMonitor,
 };
 use crate::tools::{
     ApprovalRequest, Tool, ToolContext, ToolDuplicatePolicy, ToolRetryPolicy, ToolRuntimePolicy,
@@ -38,6 +38,9 @@ pub trait ComputerToolService {
     ) -> Result<DesktopExecutionOutcome, ComputerGuardError>;
     fn last_observation(&self) -> Option<DesktopObservation>;
     fn require_approval(&self) -> bool;
+    fn list_windows(&self) -> Result<Vec<DesktopWindowSummary>, String> {
+        Ok(Vec::new())
+    }
 }
 
 #[async_trait(?Send)]
@@ -65,6 +68,10 @@ impl<C: ComputerController, M: PhysicalInputMonitor> ComputerToolService
 
     fn require_approval(&self) -> bool {
         self.policy().require_approval
+    }
+
+    fn list_windows(&self) -> Result<Vec<DesktopWindowSummary>, String> {
+        self.list_windows_guarded()
     }
 }
 
@@ -152,14 +159,17 @@ impl Tool for ComputerObserveTool {
     }
 
     fn description(&self) -> &str {
-        "Observe the active desktop window via Windows UI Automation (HWND, process, title, UIA tree digest, screen hash, element refs, and screenshot evidence)."
+        "Observe a desktop window via Windows UI Automation (HWND, process, title, UIA tree digest, screen hash, element refs, screenshot evidence) and enumerate open_windows. Pass process_name or window_title_contains to auto-locate background/minimized windows (e.g. Microsoft Teams); use computer_act with focus_window or launch_app to bring a window to the front."
     }
 
     fn parameters(&self) -> Value {
         json!({
             "type": "object",
             "properties": {
-                "target_hwnd": { "type": "integer", "description": "Optional target window HWND." }
+                "target_hwnd": { "type": "integer", "description": "Optional target window HWND." },
+                "process_name": { "type": "string", "description": "Optional process name filter (exact or substring, e.g. 'ms-teams.exe' or 'teams')." },
+                "window_title_contains": { "type": "string", "description": "Optional case-insensitive window title substring filter (e.g. 'Teams')." },
+                "include_windows": { "type": "boolean", "description": "Include up to 30 visible open_windows in the response (default true)." }
             }
         })
     }
@@ -173,9 +183,58 @@ impl Tool for ComputerObserveTool {
             Ok(s) => s,
             Err(err) => return format!("Error: {err}"),
         };
-        let target_hwnd = args.get("target_hwnd").and_then(Value::as_u64);
+        let include_windows = args
+            .get("include_windows")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let open_windows = svc.list_windows().unwrap_or_default();
+        let explicit_hwnd = args.get("target_hwnd").and_then(Value::as_u64);
+        let process_name = args
+            .get("process_name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let window_title_contains = args
+            .get("window_title_contains")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let has_filter = process_name.is_some() || window_title_contains.is_some();
+
+        let target_hwnd = if let Some(h) = explicit_hwnd {
+            Some(h)
+        } else if has_filter {
+            if let Some(matched) =
+                find_matching_window(&open_windows, process_name, window_title_contains)
+            {
+                Some(matched.hwnd)
+            } else {
+                let capped: Vec<&DesktopWindowSummary> = open_windows.iter().take(30).collect();
+                return json!({
+                    "matched": false,
+                    "process_name": process_name,
+                    "window_title_contains": window_title_contains,
+                    "hint": "No visible window matched the filter. If the app is in the tray or closed and is in computer.allowed_processes, call computer_act with action='launch_app' and app_name (e.g. 'ms-teams.exe').",
+                    "open_windows": capped,
+                })
+                .to_string();
+            }
+        } else {
+            None
+        };
+
         match svc.observe(target_hwnd).await {
-            Ok(obs) => format_desktop_observation(&obs).to_string(),
+            Ok(obs) => {
+                let mut payload = format_desktop_observation(&obs);
+                if include_windows {
+                    if let Some(obj) = payload.as_object_mut() {
+                        let capped: Vec<&DesktopWindowSummary> =
+                            open_windows.iter().take(30).collect();
+                        obj.insert("open_windows".to_string(), json!(capped));
+                    }
+                }
+                payload.to_string()
+            }
             Err(err) => format!("Error: {err}"),
         }
     }
@@ -188,7 +247,7 @@ impl Tool for ComputerActTool {
     }
 
     fn description(&self) -> &str {
-        "Perform one guarded desktop action (focus_window, invoke_ref, set_text_ref, click_point, hotkey, scroll). Always bound to expected_observation_id and expected_hwnd. Immediately yields if the user moves the mouse or presses a key."
+        "Perform one guarded desktop action (focus_window, launch_app, invoke_ref, set_text_ref, click_point, hotkey, scroll). Always bound to expected_observation_id and expected_hwnd for input actions. launch_app only permits apps listed in computer.allowed_processes. Immediately yields if the user moves the mouse or presses a key."
     }
 
     fn parameters(&self) -> Value {
@@ -197,9 +256,10 @@ impl Tool for ComputerActTool {
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["focus_window", "invoke_ref", "set_text_ref", "click_point", "hotkey", "scroll"]
+                    "enum": ["focus_window", "launch_app", "invoke_ref", "set_text_ref", "click_point", "hotkey", "scroll"]
                 },
                 "hwnd": { "type": "integer", "description": "Window handle for focus_window." },
+                "app_name": { "type": "string", "description": "Whitelisted process name for launch_app (e.g. 'ms-teams.exe')." },
                 "expected_observation_id": { "type": "string", "description": "Required observation_id from computer_observe." },
                 "expected_hwnd": { "type": "integer", "description": "Required foreground_hwnd from computer_observe." },
                 "ref_id": { "type": "string", "description": "UIA element ref_id (e.g. u1)." },
@@ -350,6 +410,9 @@ fn parse_desktop_action(args: &Value) -> Result<DesktopAction, String> {
         "focus_window" => Ok(DesktopAction::FocusWindow {
             hwnd: required_u64(args, "hwnd")?,
         }),
+        "launch_app" => Ok(DesktopAction::LaunchApp {
+            app_name: required_str(args, "app_name")?,
+        }),
         "invoke_ref" => Ok(DesktopAction::InvokeRef {
             expected_observation_id: required_str(args, "expected_observation_id")?,
             expected_hwnd: required_u64(args, "expected_hwnd")?,
@@ -431,13 +494,20 @@ mod tests {
 
     struct FakeDesktopSvc {
         obs: RefCell<DesktopObservation>,
+        windows: RefCell<Vec<DesktopWindowSummary>>,
+        last_observed_hwnd: Rc<Cell<Option<u64>>>,
         exec_calls: Rc<Cell<usize>>,
         fail_transient: Rc<Cell<bool>>,
     }
 
     #[async_trait(?Send)]
     impl ComputerController for FakeDesktopSvc {
-        async fn observe(&self, _target_hwnd: Option<u64>) -> Result<DesktopObservation, String> {
+        fn list_windows(&self) -> Result<Vec<DesktopWindowSummary>, String> {
+            Ok(self.windows.borrow().clone())
+        }
+
+        async fn observe(&self, target_hwnd: Option<u64>) -> Result<DesktopObservation, String> {
+            self.last_observed_hwnd.set(target_hwnd);
             Ok(self.obs.borrow().clone())
         }
 
@@ -458,6 +528,30 @@ mod tests {
         ws: PathBuf,
         approver: Option<Rc<dyn ApprovalHandler>>,
     ) -> (ToolRegistry, Rc<Cell<usize>>, Rc<Cell<bool>>) {
+        let (reg, exec_calls, fail_transient, _) = make_reg_with_cfg(
+            ws,
+            approver,
+            ComputerConfig {
+                enabled: true,
+                require_approval: true,
+                ..ComputerConfig::default()
+            },
+            vec![],
+        );
+        (reg, exec_calls, fail_transient)
+    }
+
+    fn make_reg_with_cfg(
+        ws: PathBuf,
+        approver: Option<Rc<dyn ApprovalHandler>>,
+        cfg: ComputerConfig,
+        windows: Vec<DesktopWindowSummary>,
+    ) -> (
+        ToolRegistry,
+        Rc<Cell<usize>>,
+        Rc<Cell<bool>>,
+        Rc<Cell<Option<u64>>>,
+    ) {
         let elements = vec![UiaElementRef {
             ref_id: "u1".into(),
             automation_id: "OkBtn".into(),
@@ -477,17 +571,15 @@ mod tests {
             screenshot_path: PathBuf::from("dobs-1.png"),
             timestamp_ms: 1_000,
         };
-        let cfg = ComputerConfig {
-            enabled: true,
-            require_approval: true,
-            ..ComputerConfig::default()
-        };
         let policy = ComputerPolicy::from_config(&cfg, &ws);
         let exec_calls = Rc::new(Cell::new(0));
         let fail_transient = Rc::new(Cell::new(false));
+        let last_observed_hwnd = Rc::new(Cell::new(None));
         let svc = Rc::new(GuardedComputerController::new(
             FakeDesktopSvc {
                 obs: RefCell::new(obs),
+                windows: RefCell::new(windows),
+                last_observed_hwnd: last_observed_hwnd.clone(),
                 exec_calls: exec_calls.clone(),
                 fail_transient: fail_transient.clone(),
             },
@@ -503,7 +595,7 @@ mod tests {
         for tool in computer_tools() {
             reg.register(tool);
         }
-        (reg, exec_calls, fail_transient)
+        (reg, exec_calls, fail_transient, last_observed_hwnd)
     }
 
     #[tokio::test]
@@ -605,5 +697,69 @@ mod tests {
             blocked.contains("blocked during unattended background trigger wake"),
             "{blocked}"
         );
+    }
+
+    #[tokio::test]
+    async fn computer_observe_resolves_filters_and_launch_app_enforces_whitelist() {
+        let tmp = tempfile::tempdir().unwrap();
+        let windows = vec![
+            DesktopWindowSummary {
+                hwnd: 198072,
+                process_name: "ms-teams.exe".into(),
+                window_title: "聊天 | Internal AI R&D | Microsoft Teams".into(),
+                minimized: true,
+            },
+            DesktopWindowSummary {
+                hwnd: 3802122,
+                process_name: "Feishu.exe".into(),
+                window_title: "飞书".into(),
+                minimized: false,
+            },
+        ];
+        let cfg = ComputerConfig {
+            enabled: true,
+            require_approval: false,
+            allowed_processes: vec!["ms-teams.exe".into(), "explorer.exe".into()],
+            ..ComputerConfig::default()
+        };
+        let (reg, exec_calls, _, last_hwnd) =
+            make_reg_with_cfg(tmp.path().to_path_buf(), None, cfg, windows);
+
+        let found = reg
+            .execute(
+                "computer_observe",
+                &json!({ "window_title_contains": "teams" }),
+            )
+            .await;
+        assert_eq!(last_hwnd.get(), Some(198072));
+        assert!(found.contains("open_windows"), "{found}");
+        assert!(found.contains("ms-teams.exe"), "{found}");
+
+        let miss = reg
+            .execute(
+                "computer_observe",
+                &json!({ "process_name": "slack.exe" }),
+            )
+            .await;
+        assert!(miss.contains("\"matched\":false"), "{miss}");
+        assert!(miss.contains("launch_app"), "{miss}");
+
+        let blocked_launch = reg
+            .execute(
+                "computer_act",
+                &json!({ "action": "launch_app", "app_name": "cmd.exe" }),
+            )
+            .await;
+        assert!(blocked_launch.contains("Error:"), "{blocked_launch}");
+        assert_eq!(exec_calls.get(), 0);
+
+        let ok_launch = reg
+            .execute(
+                "computer_act",
+                &json!({ "action": "launch_app", "app_name": "ms-teams.exe" }),
+            )
+            .await;
+        assert!(ok_launch.contains("\"status\":\"ok\""), "{ok_launch}");
+        assert_eq!(exec_calls.get(), 1);
     }
 }
