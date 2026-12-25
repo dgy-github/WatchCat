@@ -88,7 +88,72 @@ fn computer_service(ctx: &ToolContext) -> Result<Rc<dyn ComputerToolService>, St
         .ok_or_else(|| "computer controller is disabled or unavailable".to_string())
 }
 
+const MAX_VISIBLE_TEXT_CHARS: usize = 6_000;
+const MAX_COMPACT_ELEMENTS: usize = 60;
+const MAX_OPEN_WINDOWS_RETURNED: usize = 20;
+
+fn is_interactive_control_type(short_type: &str) -> bool {
+    matches!(
+        short_type,
+        "Button"
+            | "Edit"
+            | "ListItem"
+            | "TreeItem"
+            | "TabItem"
+            | "MenuItem"
+            | "Hyperlink"
+            | "ComboBox"
+            | "CheckBox"
+            | "RadioButton"
+    )
+}
+
+fn compact_text_tail(lines: Vec<String>, max_chars: usize) -> String {
+    let mut kept = Vec::new();
+    let mut used = 0usize;
+    for line in lines.into_iter().rev() {
+        let add = line.chars().count() + usize::from(!kept.is_empty());
+        if used + add > max_chars && !kept.is_empty() {
+            break;
+        }
+        used += add;
+        kept.push(line);
+    }
+    kept.reverse();
+    kept.join("\n")
+}
+
 fn format_desktop_observation(obs: &DesktopObservation) -> Value {
+    let mut seen_lines = std::collections::HashSet::new();
+    let mut text_lines = Vec::new();
+    let mut compact_elements = Vec::new();
+
+    for el in &obs.elements {
+        let short_type = el
+            .control_type
+            .strip_prefix("ControlType.")
+            .unwrap_or(el.control_type.as_str());
+        let label = el.name.split_whitespace().collect::<Vec<_>>().join(" ");
+        if !label.is_empty() && seen_lines.insert(label.clone()) {
+            text_lines.push(label.clone());
+        }
+        if compact_elements.len() < MAX_COMPACT_ELEMENTS
+            && (is_interactive_control_type(short_type) || !el.automation_id.trim().is_empty())
+        {
+            let short_label: String = label.chars().take(80).collect();
+            let [l, t, r, b] = el.bounds;
+            if short_label.is_empty() {
+                compact_elements.push(format!("{} [{short_type}] ({l},{t},{r},{b})", el.ref_id));
+            } else {
+                compact_elements.push(format!(
+                    "{} [{short_type}] {short_label} ({l},{t},{r},{b})",
+                    el.ref_id
+                ));
+            }
+        }
+    }
+
+    let visible_text = compact_text_tail(text_lines, MAX_VISIBLE_TEXT_CHARS);
     json!({
         "observation_id": obs.observation_id,
         "foreground_hwnd": obs.foreground_hwnd,
@@ -96,7 +161,9 @@ fn format_desktop_observation(obs: &DesktopObservation) -> Value {
         "window_title": obs.window_title,
         "uia_tree_digest": obs.uia_tree_digest,
         "screen_hash": obs.screen_hash,
-        "elements": obs.elements,
+        "total_elements_captured": obs.elements.len(),
+        "visible_text": visible_text,
+        "elements": compact_elements,
         "screenshot_path": obs.screenshot_path,
         "timestamp_ms": obs.timestamp_ms,
     })
@@ -209,7 +276,8 @@ impl Tool for ComputerObserveTool {
             {
                 Some(matched.hwnd)
             } else {
-                let capped: Vec<&DesktopWindowSummary> = open_windows.iter().take(30).collect();
+                let capped: Vec<&DesktopWindowSummary> =
+                    open_windows.iter().take(MAX_OPEN_WINDOWS_RETURNED).collect();
                 return json!({
                     "matched": false,
                     "process_name": process_name,
@@ -229,7 +297,7 @@ impl Tool for ComputerObserveTool {
                 if include_windows {
                     if let Some(obj) = payload.as_object_mut() {
                         let capped: Vec<&DesktopWindowSummary> =
-                            open_windows.iter().take(30).collect();
+                            open_windows.iter().take(MAX_OPEN_WINDOWS_RETURNED).collect();
                         obj.insert("open_windows".to_string(), json!(capped));
                     }
                 }
@@ -761,5 +829,58 @@ mod tests {
             .await;
         assert!(ok_launch.contains("\"status\":\"ok\""), "{ok_launch}");
         assert_eq!(exec_calls.get(), 1);
+    }
+
+    #[test]
+    fn format_desktop_observation_compacts_large_trees_and_keeps_newest_text() {
+        let mut elements = Vec::new();
+        for i in 1..=398 {
+            let name = if i % 2 == 0 {
+                format!("重复的旧消息内容 #{i} {}", "x".repeat(40))
+            } else {
+                "重复的固定标签".to_string()
+            };
+            elements.push(UiaElementRef {
+                ref_id: format!("u{i}"),
+                automation_id: String::new(),
+                control_type: "ControlType.Text".into(),
+                name,
+                bounds: [0, i, 200, i + 20],
+            });
+        }
+        elements.push(UiaElementRef {
+            ref_id: "u399".into(),
+            automation_id: "send-btn".into(),
+            control_type: "ControlType.Button".into(),
+            name: "发送消息".into(),
+            bounds: [10, 20, 80, 50],
+        });
+        elements.push(UiaElementRef {
+            ref_id: "u400".into(),
+            automation_id: String::new(),
+            control_type: "ControlType.Text".into(),
+            name: "最新消息：已经培训完了 完结撒花".into(),
+            bounds: [10, 60, 400, 90],
+        });
+        let obs = DesktopObservation {
+            observation_id: "dobs-big".into(),
+            foreground_hwnd: 198072,
+            process_name: "ms-teams.exe".into(),
+            window_title: "Microsoft Teams".into(),
+            uia_tree_digest: "abc".into(),
+            screen_hash: "def".into(),
+            elements,
+            screenshot_path: PathBuf::from("dobs-big.png"),
+            timestamp_ms: 1_000,
+        };
+        let formatted = format_desktop_observation(&obs);
+        let serialized = formatted.to_string();
+        assert!(serialized.len() < 12_000, "too large: {} bytes", serialized.len());
+        assert_eq!(formatted["total_elements_captured"], 400);
+        let vt = formatted["visible_text"].as_str().unwrap();
+        assert!(vt.contains("最新消息：已经培训完了 完结撒花"), "{vt}");
+        let elems = formatted["elements"].as_array().unwrap();
+        assert_eq!(elems.len(), 1);
+        assert!(elems[0].as_str().unwrap().contains("u399 [Button] 发送消息"));
     }
 }
