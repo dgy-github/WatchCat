@@ -62,8 +62,40 @@ export type GoalTriggerDispatchSummary = {
   suppressedCount: number;
 };
 
+export type AgentMailStatusView = {
+  enabled: boolean;
+  preset: string;
+  transportMode: "agently_cli_watch" | "imap_smtp_tls" | string;
+  username: string;
+  allowedSendersCount: number;
+  allowedSendersPreview: string[];
+  pollIntervalSecs: number;
+  allowThirdPartySend: boolean;
+  connectionState: "disabled" | "ready" | "needs_auth" | "missing_config" | "error" | string;
+  connectionDetail: string;
+  cliInstalled: boolean;
+  cliAuthorizedEmail: string | null;
+  cliDailyQuota: number | null;
+  passwordEnvSet: boolean;
+  lastPolledMs: number;
+  lastActivityMs: number;
+  seenMessagesCount: number;
+  trackedThreadsCount: number;
+  trackedDraftsCount: number;
+  pendingInboxDraftsCount: number;
+  totalAdmitted: number;
+  totalRejectedSecurity: number;
+  totalReportsSent: number;
+  totalDraftsResolved: number;
+  lastSender: string | null;
+  lastSubject: string | null;
+  lastError: string | null;
+};
+
 export class ConnectorController {
   items = $state<ConnectorStatusView[]>([]);
+  mailStatus = $state<AgentMailStatusView | null>(null);
+  mailStatusLoading = $state(false);
   busy = $state(false);
 
   formKind = $state<ConnectorKind>("file_watch");
@@ -105,6 +137,8 @@ export class ConnectorController {
     this.activeBusyOps.clear();
     this.busy = false;
     this.items = [];
+    this.mailStatus = null;
+    this.mailStatusLoading = false;
     this.editingId = "";
   };
 
@@ -113,6 +147,7 @@ export class ConnectorController {
     const workspace = this.workspace();
     if (!workspace) {
       this.items = [];
+      this.mailStatus = null;
       return;
     }
     const list = await invoke<ConnectorStatusView[]>("connectors_list", {
@@ -120,6 +155,37 @@ export class ConnectorController {
     });
     if (generation === this.loadGeneration) {
       this.items = list;
+    }
+    try {
+      const status = await invoke<AgentMailStatusView>("agent_mail_status", {
+        expectedWorkspace: workspace,
+        probeCli: false,
+      });
+      if (generation === this.loadGeneration) {
+        this.mailStatus = status;
+      }
+    } catch {
+      /* keep connector list usable even if mail status probe fails */
+    }
+  };
+
+  refreshMailStatus = async (): Promise<void> => {
+    const workspace = this.workspace();
+    if (!workspace || this.mailStatusLoading) return;
+    const generation = this.loadGeneration;
+    this.mailStatusLoading = true;
+    try {
+      const status = await invoke<AgentMailStatusView>("agent_mail_status", {
+        expectedWorkspace: workspace,
+        probeCli: true,
+      });
+      if (generation === this.loadGeneration) {
+        this.mailStatus = status;
+      }
+    } catch (error) {
+      this.notify(`检测 Agent Mail 连接失败：${error}`);
+    } finally {
+      this.mailStatusLoading = false;
     }
   };
 

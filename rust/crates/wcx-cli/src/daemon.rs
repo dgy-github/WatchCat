@@ -324,13 +324,32 @@ pub(crate) async fn run_daemon(args: &Args, base_cfg: &Config) -> i32 {
         eprintln!(
             "[wcx-daemon] started (interval={interval_secs}s, scope={scope_desc}) — Ctrl+C to stop."
         );
+        let (mail_wake_tx, mut mail_wake_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+        let _mail_watch_guard = mail_transport
+            .as_ref()
+            .and_then(|t| t.spawn_watch_listener(mail_wake_tx));
+        if _mail_watch_guard.is_some() {
+            eprintln!("[wcx-daemon] agently-cli +watch real-time mail listener active.");
+        }
         let mut ticker = tokio::time::interval(Duration::from_secs(interval_secs));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut first_tick = true;
         loop {
-            ticker.tick().await;
+            let force_mail_poll = tokio::select! {
+                _ = ticker.tick() => false,
+                recv = mail_wake_rx.recv() => {
+                    if recv.is_none() {
+                        ticker.tick().await;
+                        false
+                    } else {
+                        // Coalesce burst watch events into one cycle.
+                        while mail_wake_rx.try_recv().is_ok() {}
+                        true
+                    }
+                }
+            };
             let now_ms = daemon_now_millis();
-            match run_daemon_cycle_with_mail(
+            match run_daemon_cycle_with_mail_opts(
                 &app_server,
                 args,
                 workspace_filter.as_deref(),
@@ -338,6 +357,7 @@ pub(crate) async fn run_daemon(args: &Args, base_cfg: &Config) -> i32 {
                 &CliReqwestFeedTransport,
                 mail_io,
                 now_ms,
+                force_mail_poll,
                 None,
             )
             .await
@@ -395,7 +415,7 @@ pub(crate) async fn run_daemon_cycle(
     .await
 }
 
-/// Same as [`run_daemon_cycle`] with optional Agent Mail IMAP/SMTP remote control loop.
+/// Same as [`run_daemon_cycle`] with optional Agent Mail IMAP/SMTP/agently_cli remote control loop.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_daemon_cycle_with_mail(
     app_server: &Arc<AppServer<JsonThreadStore>>,
@@ -405,6 +425,32 @@ pub(crate) async fn run_daemon_cycle_with_mail(
     transport: &dyn FeedTransport,
     mail_io: Option<(&AgentMailConfig, &dyn MailIngressTransport, &dyn MailEgressTransport)>,
     now_ms: i64,
+    provider_override: Option<ProviderFactoryOverride<'_>>,
+) -> Result<DaemonCycleReport, String> {
+    run_daemon_cycle_with_mail_opts(
+        app_server,
+        args,
+        workspace_filter,
+        extra_connector_workspace,
+        transport,
+        mail_io,
+        now_ms,
+        false,
+        provider_override,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_daemon_cycle_with_mail_opts(
+    app_server: &Arc<AppServer<JsonThreadStore>>,
+    args: &Args,
+    workspace_filter: Option<&Path>,
+    extra_connector_workspace: Option<&Path>,
+    transport: &dyn FeedTransport,
+    mail_io: Option<(&AgentMailConfig, &dyn MailIngressTransport, &dyn MailEgressTransport)>,
+    now_ms: i64,
+    force_mail_poll: bool,
     provider_override: Option<ProviderFactoryOverride<'_>>,
 ) -> Result<DaemonCycleReport, String> {
     let mut report = DaemonCycleReport {
@@ -487,6 +533,7 @@ pub(crate) async fn run_daemon_cycle_with_mail(
                     ingress,
                     egress,
                     now_ms,
+                    force_mail_poll,
                     &mut report,
                     provider_override,
                 )
@@ -507,6 +554,7 @@ async fn process_agent_mail_cycle(
     ingress: &dyn MailIngressTransport,
     egress: &dyn MailEgressTransport,
     now_ms: i64,
+    force_mail_poll: bool,
     report: &mut DaemonCycleReport,
     provider_override: Option<ProviderFactoryOverride<'_>>,
 ) {
@@ -514,6 +562,7 @@ async fn process_agent_mail_cycle(
     let interval_ms = i64::try_from(mail_cfg.poll_interval_secs.saturating_mul(1_000))
         .unwrap_or(30_000);
     let should_poll = args.daemon_once
+        || force_mail_poll
         || state.last_polled_ms == 0
         || now_ms.saturating_sub(state.last_polled_ms) >= interval_ms;
 
@@ -548,11 +597,19 @@ async fn process_agent_mail_cycle(
                                 MailRejectReason::SenderNotAllowed | MailRejectReason::AuthFailed
                             ) {
                                 report.mail_rejected_security += 1;
+                                state.total_rejected_security += 1;
                             }
                             let _ = save_agent_mail_state(mail_ws, &state);
                         }
                         MailAdmissionOutcome::Admitted { sender, command } => {
                             state.record_seen_message(&msg.message_id);
+                            state.total_admitted += 1;
+                            state.last_activity_ms = now_ms;
+                            state.last_sender = Some(sender.clone());
+                            let subj = msg.subject.trim();
+                            if !subj.is_empty() {
+                                state.last_subject = Some(subj.chars().take(120).collect());
+                            }
                             let _ = save_agent_mail_state(mail_ws, &state);
                             report.mail_admitted += 1;
 
@@ -581,6 +638,7 @@ async fn process_agent_mail_cycle(
                                     ) {
                                         Ok(res) => {
                                             report.mail_drafts_resolved += 1;
+                                            state.total_drafts_resolved += 1;
                                             if let Some(gm) = &global_memory {
                                                 // Only pure accept or dismiss signals habit polarity;
                                                 // manual edits are neutral refinements, not rejections.
@@ -612,7 +670,10 @@ async fn process_agent_mail_cycle(
                                                 attachments: Vec::new(),
                                             };
                                             match egress.send_report(&reply) {
-                                                Ok(_) => report.mail_reports_sent += 1,
+                                                Ok(_) => {
+                                                    report.mail_reports_sent += 1;
+                                                    state.total_reports_sent += 1;
+                                                }
                                                 Err(err) => report
                                                     .mail_errors
                                                     .push(format!("draft reply send failed: {err}")),
@@ -633,6 +694,7 @@ async fn process_agent_mail_cycle(
                                             };
                                             if egress.send_report(&err_reply).is_ok() {
                                                 report.mail_reports_sent += 1;
+                                                state.total_reports_sent += 1;
                                             }
                                         }
                                     }
@@ -786,6 +848,8 @@ async fn process_agent_mail_cycle(
                         state.bind_draft(&out_msg_id, tag);
                     }
                     report.mail_reports_sent += 1;
+                    state.total_reports_sent += 1;
+                    state.last_activity_ms = now_ms;
                     let _ = save_agent_mail_state(mail_ws, &state);
                 }
                 Err(err) => {
@@ -1040,6 +1104,8 @@ async fn execute_mail_task(
     match egress.send_report(&outbound) {
         Ok(out_msg_id) => {
             report.mail_reports_sent += 1;
+            state.total_reports_sent += 1;
+            state.last_activity_ms = now_ms;
             state.bind_thread(&out_msg_id, thread_id.as_str());
             if let Some(did) = first_draft_id {
                 state.bind_draft(&out_msg_id, &did);

@@ -8,10 +8,11 @@
 
 use std::collections::HashSet;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -395,6 +396,25 @@ pub(crate) struct AgentlyCliTransport {
     cfg: AgentMailConfig,
     cli_bin: String,
     fetched_ids: Arc<Mutex<HashSet<String>>>,
+    queued_watch_messages: Arc<Mutex<Vec<InboundMailMessage>>>,
+}
+
+/// Lifecycle guard that stops the background `agently-cli +watch` process on drop.
+pub(crate) struct AgentlyWatchGuard {
+    stop: Arc<AtomicBool>,
+    child: Arc<Mutex<Option<Child>>>,
+}
+
+impl Drop for AgentlyWatchGuard {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Ok(mut guard) = self.child.lock() {
+            if let Some(mut proc) = guard.take() {
+                let _ = proc.kill();
+                let _ = proc.wait();
+            }
+        }
+    }
 }
 
 impl AgentlyCliTransport {
@@ -414,7 +434,106 @@ impl AgentlyCliTransport {
             cfg,
             cli_bin,
             fetched_ids: Arc::new(Mutex::new(HashSet::new())),
+            queued_watch_messages: Arc::new(Mutex::new(Vec::new())),
         }
+    }
+
+    pub(crate) fn spawn_watch_listener(
+        &self,
+        wake_tx: tokio::sync::mpsc::UnboundedSender<()>,
+    ) -> Option<AgentlyWatchGuard> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let child_slot: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
+        let stop_bg = stop.clone();
+        let child_bg = child_slot.clone();
+        let cli_bin = self.cli_bin.clone();
+        let fetched_ids = self.fetched_ids.clone();
+        let queued = self.queued_watch_messages.clone();
+
+        std::thread::spawn(move || {
+            let mut backoff_secs = 3u64;
+            while !stop_bg.load(Ordering::SeqCst) {
+                let spawned = Command::new(&cli_bin)
+                    .args(["message", "+watch", "--msg-format", "full"])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::inherit())
+                    .spawn();
+                let mut child = match spawned {
+                    Ok(child) => child,
+                    Err(err) => {
+                        eprintln!(
+                            "[wcx-daemon] agently-cli +watch spawn failed: {err} (retry in {backoff_secs}s)"
+                        );
+                        sleep_with_stop(&stop_bg, backoff_secs);
+                        backoff_secs = (backoff_secs * 2).min(15);
+                        continue;
+                    }
+                };
+                backoff_secs = 3;
+                let stdout = child.stdout.take();
+                if let Ok(mut guard) = child_bg.lock() {
+                    *guard = Some(child);
+                }
+                if let Some(stdout) = stdout {
+                    let reader = BufReader::new(stdout);
+                    for line in reader.lines() {
+                        if stop_bg.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        let Ok(line) = line else {
+                            break;
+                        };
+                        let now_ms = SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .unwrap_or_default()
+                            .as_millis()
+                            .try_into()
+                            .unwrap_or(i64::MAX);
+                        match parse_agently_watch_line(&line, now_ms) {
+                            Ok(Some(msg)) => {
+                                if let Ok(mut seen) = fetched_ids.lock() {
+                                    seen.insert(msg.message_id.clone());
+                                }
+                                if let Ok(mut q) = queued.lock() {
+                                    q.push(msg);
+                                }
+                                let _ = wake_tx.send(());
+                            }
+                            Ok(None) => {}
+                            Err(err) => {
+                                eprintln!("[wcx-daemon] agently-cli +watch event error: {err}");
+                            }
+                        }
+                    }
+                }
+                if let Ok(mut guard) = child_bg.lock() {
+                    if let Some(mut proc) = guard.take() {
+                        let _ = proc.kill();
+                        let _ = proc.wait();
+                    }
+                }
+                if !stop_bg.load(Ordering::SeqCst) {
+                    sleep_with_stop(&stop_bg, backoff_secs);
+                    backoff_secs = (backoff_secs * 2).min(15);
+                }
+            }
+        });
+
+        Some(AgentlyWatchGuard {
+            stop,
+            child: child_slot,
+        })
+    }
+}
+
+fn sleep_with_stop(stop: &AtomicBool, secs: u64) {
+    let steps = secs.saturating_mul(4);
+    for _ in 0..steps {
+        if stop.load(Ordering::SeqCst) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(250));
     }
 }
 
@@ -431,6 +550,16 @@ impl LiveMailTransport {
             Self::AgentlyCli(AgentlyCliTransport::new(cfg))
         } else {
             Self::ImapSmtp(RustlsImapSmtpTransport::new(cfg))
+        }
+    }
+
+    pub(crate) fn spawn_watch_listener(
+        &self,
+        wake_tx: tokio::sync::mpsc::UnboundedSender<()>,
+    ) -> Option<AgentlyWatchGuard> {
+        match self {
+            Self::ImapSmtp(_) => None,
+            Self::AgentlyCli(inner) => inner.spawn_watch_listener(wake_tx),
         }
     }
 }
@@ -605,21 +734,17 @@ pub(crate) fn parse_agently_list_json(raw: &str) -> Result<Vec<AgentlyListItem>,
     Ok(out)
 }
 
-pub(crate) fn parse_agently_read_json(
-    raw: &str,
+fn parse_agently_message_object(
+    data: &Value,
     now_ms: i64,
 ) -> Result<InboundMailMessage, String> {
-    let envelope = check_agently_envelope(raw, "message +read")?;
-    let data = envelope
-        .get("data")
-        .ok_or_else(|| "agently-cli message +read missing data object".to_string())?;
     let message_id = data
         .get("message_id")
         .and_then(Value::as_str)
         .or_else(|| data.get("rfc_message_id").and_then(Value::as_str))
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| "agently-cli message +read missing message_id".to_string())?
+        .ok_or_else(|| "agently-cli message missing message_id".to_string())?
         .to_string();
     let from = data
         .pointer("/from/email")
@@ -712,6 +837,48 @@ pub(crate) fn parse_agently_read_json(
         auto_submitted: false,
         received_at_ms,
     })
+}
+
+pub(crate) fn parse_agently_read_json(
+    raw: &str,
+    now_ms: i64,
+) -> Result<InboundMailMessage, String> {
+    let envelope = check_agently_envelope(raw, "message +read")?;
+    let data = envelope
+        .get("data")
+        .ok_or_else(|| "agently-cli message +read missing data object".to_string())?;
+    parse_agently_message_object(data, now_ms)
+}
+
+/// Parse one NDJSON line emitted by `agently-cli message +watch --msg-format full`.
+pub(crate) fn parse_agently_watch_line(
+    line: &str,
+    now_ms: i64,
+) -> Result<Option<InboundMailMessage>, String> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let value: Value = serde_json::from_str(trimmed)
+        .map_err(|err| format!("failed to parse agently-cli +watch line: {err}"))?;
+    if let Some(fetch_err) = value.get("fetch_error").and_then(Value::as_object) {
+        let msg = fetch_err
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown fetch error");
+        return Err(msg.to_string());
+    }
+    let Some(msg_obj) = value.get("message") else {
+        return Ok(None);
+    };
+    let dir_name = msg_obj
+        .pointer("/dir/dir_name")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if !dir_name.is_empty() && !dir_name.eq_ignore_ascii_case("inbox") {
+        return Ok(None);
+    }
+    parse_agently_message_object(msg_obj, now_ms).map(Some)
 }
 
 pub(crate) fn build_agently_egress_args(
@@ -1071,6 +1238,13 @@ fn agently_download_blocking(
 
 impl MailIngressTransport for AgentlyCliTransport {
     fn fetch_since_uid(&self, _last_uid: u64) -> Result<Vec<InboundMailMessage>, String> {
+        if let Ok(mut queued) = self.queued_watch_messages.lock() {
+            if !queued.is_empty() {
+                let mut drained: Vec<InboundMailMessage> = queued.drain(..).collect();
+                drained.sort_by_key(|m| m.received_at_ms);
+                return Ok(drained);
+            }
+        }
         let cfg = self.cfg.clone();
         let cli_bin = self.cli_bin.clone();
         let fetched = self.fetched_ids.clone();
@@ -1331,5 +1505,69 @@ mod tests {
                 r#"{"ok": true, "data": {"saved_to": "C:\\Windows\\System32\\cmd.exe"}}"#;
             assert!(parse_agently_download_json(win_drive_escape, dest).is_err());
         }
+    }
+
+    #[test]
+    fn agently_watch_line_parses_full_message_skips_non_inbox_and_reports_fetch_error() {
+        assert!(parse_agently_watch_line("   ", 0).unwrap().is_none());
+
+        let sent_line = r#"{"message":{"message_id":"msg_sent_1","dir":{"dir_name":"sent"},"from":{"email":"direnjie@agent.qq.com"},"subject":"out","body":"hi","body_format":"PLAIN"}}"#;
+        assert!(parse_agently_watch_line(sent_line, 0).unwrap().is_none());
+
+        let err_line = r#"{"fetch_error":{"type":"transient","message":"rate limited"}}"#;
+        assert!(parse_agently_watch_line(err_line, 0)
+            .unwrap_err()
+            .contains("rate limited"));
+
+        let inbox_line = r#"{"message":{"message_id":"msg_watch_9","dir":{"dir_name":"inbox"},"from":{"email":"2537676793@qq.com"},"subject":"Re: 巡检","body":"继续分析<br><p>---原始邮件---</p><p>[WCX-THREAD:mail-9]</p>","body_format":"HTML","created_at":"2026-12-25T05:00:00Z","attachments":[]}}"#;
+        let msg = parse_agently_watch_line(inbox_line, 0).unwrap().unwrap();
+        assert_eq!(msg.message_id, "msg_watch_9");
+        assert_eq!(msg.text_body, "继续分析");
+        assert_eq!(msg.references, vec!["wcx-thread:mail-9".to_string()]);
+    }
+
+    #[test]
+    fn agently_transport_drains_queued_watch_messages_before_polling() {
+        let cfg = AgentMailConfig {
+            enabled: true,
+            preset: "agently_cli".into(),
+            username: "direnjie@agent.qq.com".into(),
+            allowed_senders: vec!["2537676793@qq.com".into()],
+            ..AgentMailConfig::default()
+        };
+        let transport = AgentlyCliTransport::new(cfg);
+        {
+            let mut q = transport.queued_watch_messages.lock().unwrap();
+            q.push(InboundMailMessage {
+                uid: 0,
+                message_id: "msg_later".into(),
+                in_reply_to: None,
+                references: Vec::new(),
+                from: "2537676793@qq.com".into(),
+                subject: "second".into(),
+                text_body: "2".into(),
+                attachments: Vec::new(),
+                auth_results: None,
+                auto_submitted: false,
+                received_at_ms: 200,
+            });
+            q.push(InboundMailMessage {
+                uid: 0,
+                message_id: "msg_earlier".into(),
+                in_reply_to: None,
+                references: Vec::new(),
+                from: "2537676793@qq.com".into(),
+                subject: "first".into(),
+                text_body: "1".into(),
+                attachments: Vec::new(),
+                auth_results: None,
+                auto_submitted: false,
+                received_at_ms: 100,
+            });
+        }
+        let drained = transport.fetch_since_uid(0).unwrap();
+        let ids: Vec<&str> = drained.iter().map(|m| m.message_id.as_str()).collect();
+        assert_eq!(ids, vec!["msg_earlier", "msg_later"]);
+        assert!(transport.queued_watch_messages.lock().unwrap().is_empty());
     }
 }

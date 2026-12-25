@@ -126,6 +126,35 @@
     }
     return [spec.icsPath, spec.icsUrl].filter(Boolean).join(" + ") || "未指定";
   }
+
+  function mailStateLabel(state: string): string {
+    switch (state) {
+      case "ready":
+        return "已就绪";
+      case "needs_auth":
+        return "待授权";
+      case "missing_config":
+        return "待配置";
+      case "error":
+        return "异常";
+      default:
+        return "未启用";
+    }
+  }
+
+  function mailStateTone(state: string): string {
+    switch (state) {
+      case "ready":
+        return "ok";
+      case "needs_auth":
+      case "missing_config":
+        return "warn";
+      case "error":
+        return "error";
+      default:
+        return "muted";
+    }
+  }
 </script>
 
 <aside class="rightpanel patrol-panel">
@@ -139,6 +168,89 @@
   </div>
 
   <div class="rp-body">
+    <section class="patrol-card patrol-mail-card" aria-label="Agent Mail 连接状态与收发摘要">
+      <div class="patrol-card-head">
+        <div>
+          <strong>Agent Mail 远程邮箱与收发摘要</strong>
+          <small>
+            {#if connectors.mailStatus}
+              {connectors.mailStatus.username || "未填写代理邮箱"} ·
+              {connectors.mailStatus.transportMode === "agently_cli_watch" ? "agently-cli +watch 实时" : "IMAP/SMTP TLS"}
+              {#if connectors.mailStatus.cliDailyQuota}
+                · 日配额 {connectors.mailStatus.cliDailyQuota}
+              {/if}
+            {:else}
+              正在读取 Agent Mail 状态…
+            {/if}
+          </small>
+        </div>
+        <div class="patrol-mail-badges">
+          {#if connectors.mailStatus}
+            <span class={`inbox-status st-${mailStateTone(connectors.mailStatus.connectionState)}`}>
+              {mailStateLabel(connectors.mailStatus.connectionState)}
+            </span>
+          {/if}
+          <button
+            class="plain"
+            onclick={() => void connectors.refreshMailStatus()}
+            disabled={connectors.mailStatusLoading}
+          >
+            {connectors.mailStatusLoading ? "检测中…" : "检测连接"}
+          </button>
+        </div>
+      </div>
+
+      {#if connectors.mailStatus}
+        {@const ms = connectors.mailStatus}
+        <p class="patrol-mail-detail">{ms.connectionDetail}</p>
+        {#if ms.allowedSendersCount > 0}
+          <div class="patrol-mail-recent">
+            <span>白名单 {ms.allowedSendersCount} 个：<code>{ms.allowedSendersPreview.join(", ")}</code></span>
+            <span>{ms.allowThirdPartySend ? "允许第三方发信" : "仅允许回邮白名单"}</span>
+          </div>
+        {/if}
+        <div class="patrol-mail-stats" role="group" aria-label="Agent Mail 收发统计">
+          <div class="patrol-mail-stat">
+            <span>已接入指令</span>
+            <strong>{ms.totalAdmitted}</strong>
+            <small>已去重 {ms.seenMessagesCount}</small>
+          </div>
+          <div class="patrol-mail-stat">
+            <span>已回邮汇报</span>
+            <strong>{ms.totalReportsSent}</strong>
+            <small>关联会话 {ms.trackedThreadsCount}</small>
+          </div>
+          <div class="patrol-mail-stat">
+            <span>安全拦截</span>
+            <strong>{ms.totalRejectedSecurity}</strong>
+            <small>白名单/鉴权拒收</small>
+          </div>
+          <button
+            type="button"
+            class="patrol-mail-stat patrol-mail-stat-btn"
+            onclick={openInbox}
+            disabled={ms.pendingInboxDraftsCount === 0}
+          >
+            <span>待审草稿</span>
+            <strong>{ms.pendingInboxDraftsCount}</strong>
+            <small>已结算 {ms.totalDraftsResolved}</small>
+          </button>
+        </div>
+        <div class="patrol-mail-recent">
+          <span>最近巡检：{connectors.formatTime(ms.lastPolledMs)}</span>
+          {#if ms.lastSender || ms.lastSubject}
+            <span>
+              最近来信：<code>{ms.lastSender || "未知"}</code>
+              {#if ms.lastSubject} · {ms.lastSubject}{/if}
+            </span>
+          {/if}
+        </div>
+        {#if ms.lastError}
+          <div class="patrol-conn-error">最近异常：{ms.lastError}</div>
+        {/if}
+      {/if}
+    </section>
+
     <section class="patrol-card" aria-label="当前会话唤醒策略配置">
       <div class="patrol-card-head">
         <div>

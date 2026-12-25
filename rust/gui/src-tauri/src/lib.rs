@@ -4275,6 +4275,235 @@ async fn connectors_poll_now(
     Ok(report)
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AgentMailStatusView {
+    enabled: bool,
+    preset: String,
+    transport_mode: String,
+    username: String,
+    allowed_senders_count: usize,
+    allowed_senders_preview: Vec<String>,
+    poll_interval_secs: u64,
+    allow_third_party_send: bool,
+    connection_state: String,
+    connection_detail: String,
+    cli_installed: bool,
+    cli_authorized_email: Option<String>,
+    cli_daily_quota: Option<u64>,
+    password_env_set: bool,
+    last_polled_ms: i64,
+    last_activity_ms: i64,
+    seen_messages_count: usize,
+    tracked_threads_count: usize,
+    tracked_drafts_count: usize,
+    pending_inbox_drafts_count: usize,
+    total_admitted: u64,
+    total_rejected_security: u64,
+    total_reports_sent: u64,
+    total_drafts_resolved: u64,
+    last_sender: Option<String>,
+    last_subject: Option<String>,
+    last_error: Option<String>,
+}
+
+fn probe_agently_cli_identity() -> (bool, Option<String>, Option<u64>, Option<String>) {
+    let cli_bin = std::env::var("WATCHCAT_AGENTLY_CLI_BIN")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            if cfg!(windows) {
+                "agently-cli.cmd".to_string()
+            } else {
+                "agently-cli".to_string()
+            }
+        });
+    let output = match std::process::Command::new(&cli_bin).arg("+me").output() {
+        Ok(out) => out,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return (false, None, None, Some(format!("未找到 {cli_bin}")));
+        }
+        Err(err) => {
+            return (false, None, None, Some(format!("调用 {cli_bin} 失败：{err}")));
+        }
+    };
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let parsed: serde_json::Value = match serde_json::from_str(stdout.trim()) {
+        Ok(val) => val,
+        Err(err) => {
+            let detail = String::from_utf8_lossy(&output.stderr);
+            return (
+                true,
+                None,
+                None,
+                Some(if detail.trim().is_empty() {
+                    format!("解析 +me 输出失败：{err}")
+                } else {
+                    detail.trim().chars().take(120).collect()
+                }),
+            );
+        }
+    };
+    if !output.status.success() || parsed.get("ok").and_then(serde_json::Value::as_bool) != Some(true)
+    {
+        let msg = parsed
+            .pointer("/error/message")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("尚未完成 OAuth 授权");
+        return (true, None, None, Some(msg.to_string()));
+    }
+    let email = parsed
+        .pointer("/data/aliases")
+        .and_then(serde_json::Value::as_array)
+        .and_then(|arr| {
+            arr.iter()
+                .find(|a| a.get("is_primary").and_then(serde_json::Value::as_bool) == Some(true))
+                .or_else(|| arr.first())
+        })
+        .and_then(|a| a.get("email"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string);
+    let daily_quota = parsed
+        .pointer("/data/rate_limits/daily_send_quota")
+        .and_then(serde_json::Value::as_u64);
+    (true, email, daily_quota, None)
+}
+
+fn collect_agent_mail_status(
+    workspace: &Path,
+    cfg: &wcx_config::AgentMailConfig,
+    probe_live_cli: bool,
+) -> AgentMailStatusView {
+    let state = wcx_core::load_agent_mail_state(workspace);
+    let pending_inbox_drafts_count = wcx_core::list_pending_inbox_draft_summaries(workspace).len();
+    let uses_agently = cfg.uses_agently_cli();
+    let transport_mode = if uses_agently {
+        "agently_cli_watch"
+    } else {
+        "imap_smtp_tls"
+    }
+    .to_string();
+    let allowed_senders_clean: Vec<String> = cfg
+        .allowed_senders
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let allowed_senders_count = allowed_senders_clean.len();
+    let allowed_senders_preview = allowed_senders_clean.into_iter().take(3).collect();
+    let password_env_set = !cfg.password_env.trim().is_empty()
+        && std::env::var(cfg.password_env.trim())
+            .ok()
+            .is_some_and(|val| !val.trim().is_empty());
+
+    let (cli_installed, cli_authorized_email, cli_daily_quota, cli_err) =
+        if uses_agently && probe_live_cli {
+            probe_agently_cli_identity()
+        } else {
+            (false, None, None, None)
+        };
+
+    let (connection_state, connection_detail) = if !cfg.enabled {
+        (
+            "disabled".to_string(),
+            "未启用（请在 设置 → 远程与操控 中开启 Agent Mail）".to_string(),
+        )
+    } else if cfg.username.trim().is_empty() || allowed_senders_count == 0 {
+        (
+            "missing_config".to_string(),
+            "缺少代理邮箱地址或发件人白名单配置".to_string(),
+        )
+    } else if uses_agently {
+        if !probe_live_cli {
+            (
+                "ready".to_string(),
+                "已配置 Agently CLI OAuth 实时监听（点击“检测连接”核验授权）".to_string(),
+            )
+        } else if !cli_installed {
+            (
+                "error".to_string(),
+                cli_err.unwrap_or_else(|| "未检测到本机 agently-cli".to_string()),
+            )
+        } else if let Some(auth_email) = &cli_authorized_email {
+            (
+                "ready".to_string(),
+                format!("OAuth 已授权（{auth_email}）· +watch 实时监听就绪"),
+            )
+        } else {
+            (
+                "needs_auth".to_string(),
+                cli_err.unwrap_or_else(|| "请先执行 agently-cli auth login 完成授权".to_string()),
+            )
+        }
+    } else if !password_env_set {
+        (
+            "missing_config".to_string(),
+            format!("环境变量 {} 未设置授权码", cfg.password_env.trim()),
+        )
+    } else if let Some(err) = &state.last_error {
+        ("error".to_string(), format!("最近轮询异常：{err}"))
+    } else {
+        (
+            "ready".to_string(),
+            format!("已配置 {}:{} / {}:{}", cfg.imap_host, cfg.imap_port, cfg.smtp_host, cfg.smtp_port),
+        )
+    };
+
+    AgentMailStatusView {
+        enabled: cfg.enabled,
+        preset: cfg.preset.clone(),
+        transport_mode,
+        username: cfg.username.clone(),
+        allowed_senders_count,
+        allowed_senders_preview,
+        poll_interval_secs: cfg.poll_interval_secs,
+        allow_third_party_send: cfg.allow_third_party_send,
+        connection_state,
+        connection_detail,
+        cli_installed,
+        cli_authorized_email,
+        cli_daily_quota,
+        password_env_set,
+        last_polled_ms: state.last_polled_ms,
+        last_activity_ms: state.last_activity_ms,
+        seen_messages_count: state.seen_message_ids.len(),
+        tracked_threads_count: state.message_to_thread.len(),
+        tracked_drafts_count: state.message_to_draft.len(),
+        pending_inbox_drafts_count,
+        total_admitted: state.total_admitted,
+        total_rejected_security: state.total_rejected_security,
+        total_reports_sent: state.total_reports_sent,
+        total_drafts_resolved: state.total_drafts_resolved,
+        last_sender: state.last_sender,
+        last_subject: state.last_subject,
+        last_error: state.last_error,
+    }
+}
+
+#[tauri::command]
+async fn agent_mail_status(
+    expected_workspace: Option<String>,
+    probe_cli: Option<bool>,
+    state: tauri::State<'_, AppState>,
+) -> Result<AgentMailStatusView, String> {
+    let workspace = with_optional_workspace_snapshot(&state, expected_workspace.as_deref(), |ws| {
+        Ok(ws.to_path_buf())
+    })?;
+    let probe = probe_cli.unwrap_or(false);
+    tokio::task::spawn_blocking(move || {
+        let cfg = load_config(Overrides {
+            workspace: Some(workspace.clone()),
+            ..Default::default()
+        })
+        .map_err(|e| e.to_string())?;
+        Ok(collect_agent_mail_status(&workspace, &cfg.agent_mail, probe))
+    })
+    .await
+    .map_err(|error| format!("读取 Agent Mail 状态失败：{error}"))?
+}
+}
+
 fn configured_workspace() -> Result<(Config, PathBuf), String> {
     let cfg = load_config(Overrides {
         workspace: std::env::current_dir().ok(),
@@ -5674,6 +5903,7 @@ pub fn run() {
             connector_upsert,
             connector_remove,
             connectors_poll_now,
+            agent_mail_status,
             open_memory_file,
             get_workspace,
         ])
@@ -6003,6 +6233,67 @@ mod tests {
         assert!(
             persisted_agently.contains("agently_cli"),
             "{persisted_agently}"
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn collect_agent_mail_status_reports_disabled_agently_and_imap_summaries() {
+        let root = unique_test_dir("agent-mail-status-summary");
+        fs::create_dir_all(root.join(".wcx").join("inbox")).unwrap();
+        let mut state = wcx_core::AgentMailState::default();
+        state.record_seen_message("msg_1");
+        state.total_admitted = 4;
+        state.total_rejected_security = 2;
+        state.total_reports_sent = 3;
+        state.total_drafts_resolved = 1;
+        state.last_activity_ms = 1_798_170_000_000;
+        state.last_sender = Some("2537676793@qq.com".into());
+        state.last_subject = Some("周报整理".into());
+        wcx_core::save_agent_mail_state(&root, &state).unwrap();
+        fs::write(
+            root.join(".wcx").join("inbox").join("drf_1.json"),
+            serde_json::json!({
+                "draftId": "drf_1",
+                "channel": "email",
+                "title": "待审草稿",
+                "status": "pending_review",
+                "createdAtMs": 1_798_170_000_000_i64
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let disabled = collect_agent_mail_status(&root, &wcx_config::AgentMailConfig::default(), false);
+        assert_eq!(disabled.connection_state, "disabled");
+        assert_eq!(disabled.pending_inbox_drafts_count, 1);
+
+        let agently_cfg = wcx_config::AgentMailConfig {
+            enabled: true,
+            preset: "agently_cli".into(),
+            username: "direnjie@agent.qq.com".into(),
+            allowed_senders: vec!["2537676793@qq.com".into()],
+            ..wcx_config::AgentMailConfig::default()
+        };
+        let status = collect_agent_mail_status(&root, &agently_cfg, false);
+        assert_eq!(status.transport_mode, "agently_cli_watch");
+        assert_eq!(status.connection_state, "ready");
+        assert_eq!(status.total_admitted, 4);
+        assert_eq!(status.total_rejected_security, 2);
+        assert_eq!(status.total_reports_sent, 3);
+        assert_eq!(status.total_drafts_resolved, 1);
+        assert_eq!(status.seen_messages_count, 1);
+        assert_eq!(status.pending_inbox_drafts_count, 1);
+        assert_eq!(status.last_sender.as_deref(), Some("2537676793@qq.com"));
+
+        let missing_cfg = wcx_config::AgentMailConfig {
+            enabled: true,
+            preset: "agently_cli".into(),
+            ..wcx_config::AgentMailConfig::default()
+        };
+        assert_eq!(
+            collect_agent_mail_status(&root, &missing_cfg, false).connection_state,
+            "missing_config"
         );
         let _ = fs::remove_dir_all(root);
     }

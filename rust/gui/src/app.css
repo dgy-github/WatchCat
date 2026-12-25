@@ -2959,3 +2959,25 @@ footer {
   padding: 0.3rem 0.48rem; border-radius: 7px;
   background: color-mix(in srgb, var(--danger) 12%, transparent); color: var(--danger); font-size: 0.69rem;
 }
+.patrol-mail-badges { display: flex; flex: 0 0 auto; align-items: center; gap: 0.35rem; }
+.patrol-mail-detail { margin: 0; color: var(--ink-2); font-size: 0.72rem; line-height: 1.4; }
+.patrol-mail-stats {
+  display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 0.36rem;
+}
+.patrol-mail-stat {
+  display: flex; flex-direction: column; align-items: flex-start; gap: 0.1rem;
+  min-width: 0; padding: 0.42rem 0.5rem; border: 1px solid var(--line);
+  border-radius: 8px; background: var(--surface-soft); text-align: left;
+}
+.patrol-mail-stat-btn { cursor: pointer; font: inherit; }
+.patrol-mail-stat-btn:disabled { cursor: default; opacity: 0.85; }
+.patrol-mail-stat-btn:not(:disabled):hover { border-color: var(--accent-line); background: var(--accent-soft); }
+.patrol-mail-stat span { color: var(--ink-3); font-size: 0.65rem; }
+.patrol-mail-stat strong { color: var(--ink); font-size: 0.92rem; line-height: 1.2; font-variant-numeric: tabular-nums; }
+.patrol-mail-stat small { color: var(--ink-3); font-size: 0.63rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%; }
+.patrol-mail-recent {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+  gap: 0.25rem 0.6rem; color: var(--ink-3); font-size: 0.67rem;
+}
+.patrol-mail-recent code { color: var(--ink-2); font-size: 0.65rem; }
+.inbox-status.st-error { color: var(--danger); background: color-mix(in srgb, var(--danger) 12%, transparent); }

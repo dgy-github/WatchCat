@@ -161,6 +161,20 @@ pub struct AgentMailState {
     pub last_digest_digest: Option<String>,
     #[serde(default)]
     pub last_error: Option<String>,
+    #[serde(default)]
+    pub total_admitted: u64,
+    #[serde(default)]
+    pub total_rejected_security: u64,
+    #[serde(default)]
+    pub total_reports_sent: u64,
+    #[serde(default)]
+    pub total_drafts_resolved: u64,
+    #[serde(default)]
+    pub last_activity_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_sender: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_subject: Option<String>,
 }
 
 impl AgentMailState {
