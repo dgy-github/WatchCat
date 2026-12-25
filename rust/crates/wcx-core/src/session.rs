@@ -959,6 +959,40 @@ impl Session {
         })
     }
 
+    /// Fallback invoked when semantic compaction cannot find a safe cut (e.g. a
+    /// Turn-1 oversized tool output). Archives oversized `tool` results across
+    /// the entire history into hash/path-anchored excerpts without touching
+    /// `user` or `assistant` messages.
+    pub fn archive_oversized_tool_outputs_for_compaction(
+        &mut self,
+        max_tool_result_chars: usize,
+    ) -> Option<GenerationalArchiveStats> {
+        let threshold = max_tool_result_chars.max(1_000);
+        let mut archived_messages = 0usize;
+        let mut chars_before = 0usize;
+        let mut chars_after = 0usize;
+        for msg in &mut self.messages {
+            if role(msg) != Some("tool") {
+                continue;
+            }
+            if let Some((before, after)) = archive_tool_result_message(msg, threshold) {
+                archived_messages += 1;
+                chars_before += before;
+                chars_after += after;
+            }
+        }
+        if archived_messages == 0 {
+            return None;
+        }
+        self.rewrite_log();
+        Some(GenerationalArchiveStats {
+            archived_messages,
+            chars_before,
+            chars_after,
+            watermark_index: self.messages.len(),
+        })
+    }
+
     fn edited_body(
         &self,
         system_notes: &[String],
@@ -2477,5 +2511,36 @@ mod tests {
         assert!(restored.contains("src/lib.rs:10"), "{restored}");
         assert_eq!(reloaded.messages[1]["tool_call_id"].as_str(), Some("call-1"));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn compaction_fallback_archives_turn_one_oversized_tool_outputs_only() {
+        let mut s = Session::new("sys");
+        s.add_user_text("看下 Teams 最新消息");
+        s.messages.push(json!({
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{
+                "id": "call-big",
+                "type": "function",
+                "function": {"name": "computer_observe", "arguments": "{}"}
+            }]
+        }));
+        let big = format!(
+            "log=C:/tmp/out.log\n{}\nTAIL_LATEST_MSG",
+            "0123456789abcdef".repeat(4_000)
+        );
+        s.add_tool_result("call-big", "computer_observe", &big);
+
+        let stats = s
+            .archive_oversized_tool_outputs_for_compaction(4_000)
+            .expect("turn-1 oversized tool output should be archived");
+        assert_eq!(stats.archived_messages, 1);
+        assert!(stats.chars_after < stats.chars_before);
+        assert_eq!(s.messages[0]["content"].as_str(), Some("看下 Teams 最新消息"));
+        let archived = s.messages[2]["content"].as_str().unwrap();
+        assert!(archived.starts_with(ARCHIVED_TOOL_OUTPUT_PREFIX), "{archived}");
+        assert!(archived.contains("TAIL_LATEST_MSG"), "{archived}");
+        assert!(s.archive_oversized_tool_outputs_for_compaction(4_000).is_none());
     }
 }
