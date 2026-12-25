@@ -427,3 +427,18 @@ async fn focus_window_blocks_non_whitelisted_process() {
         .unwrap_err();
     assert!(matches!(err, ComputerGuardError::ProtectedWindowBlocked { .. }));
 }
+
+#[test]
+fn uia_filter_skips_empty_layout_containers_and_keeps_content() {
+    let b = [0, 0, 120, 40];
+    assert!(!is_meaningful_uia_element("ControlType.Pane", "", "", b));
+    assert!(!is_meaningful_uia_element("ControlType.Group", "   ", "root", b));
+    assert!(!is_meaningful_uia_element("ControlType.Button", "", "", b));
+    assert!(!is_meaningful_uia_element("ControlType.Text", "hi", "", [10, 10, 10, 20]));
+
+    assert!(is_meaningful_uia_element("ControlType.Text", "你好", "", b));
+    assert!(is_meaningful_uia_element("ControlType.Group", "聊天消息正文", "", b));
+    assert!(is_meaningful_uia_element("ControlType.Button", "发送", "", b));
+    assert!(is_meaningful_uia_element("ControlType.Edit", "", "", b));
+    assert!(is_meaningful_uia_element("ControlType.Button", "", "send-btn", b));
+}

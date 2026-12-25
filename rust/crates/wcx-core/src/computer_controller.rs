@@ -533,6 +533,42 @@ fn normalize_proc_name(raw: &str) -> String {
     base.strip_suffix(".exe").unwrap_or(&base).to_string()
 }
 
+/// Return `true` when a UIA element carries meaningful text, identity, or
+/// editable input value rather than being an empty Electron/WebView2 layout container.
+pub fn is_meaningful_uia_element(
+    control_type: &str,
+    name: &str,
+    automation_id: &str,
+    bounds: [i32; 4],
+) -> bool {
+    let width = bounds[2].saturating_sub(bounds[0]);
+    let height = bounds[3].saturating_sub(bounds[1]);
+    if width <= 0 || height <= 0 {
+        return false;
+    }
+    let has_name = !name.trim().is_empty();
+    let has_aid = !automation_id.trim().is_empty();
+    const SKIP_EMPTY_TYPES: &[&str] = &[
+        "ControlType.Pane",
+        "ControlType.Group",
+        "ControlType.Custom",
+        "ControlType.Document",
+        "ControlType.Image",
+        "ControlType.Separator",
+        "ControlType.ScrollBar",
+        "ControlType.Header",
+        "ControlType.HeaderItem",
+        "ControlType.Window",
+    ];
+    if !has_name && SKIP_EMPTY_TYPES.contains(&control_type.trim()) {
+        return false;
+    }
+    if !has_name && !has_aid && control_type.trim() != "ControlType.Edit" {
+        return false;
+    }
+    true
+}
+
 /// Find the best matching window by `process_name` (exact or substring, `.exe`-insensitive)
 /// and/or `window_title_contains` (case-insensitive substring). Prefers non-minimized windows.
 pub fn find_matching_window<'a>(
@@ -1152,17 +1188,25 @@ Start-Sleep -Milliseconds 350
         self.observe(Some(hwnd)).await
     }
 
-    #[cfg(windows)]
-    async fn capture_uia_and_screenshot(
-        &self,
-        hwnd: u64,
-        process_name: String,
-        window_title: String,
-    ) -> Result<DesktopObservation, String> {
-        let _ = std::fs::create_dir_all(&self.policy.evidence_dir);
-        let obs_id = next_observation_id();
-        let shot_path = self.policy.evidence_dir.join(format!("{obs_id}.png"));
-        let script = r#"
+#[cfg(windows)]
+const UIA_FILTER_HEADER_PS: &str = r#"
+$maxScan = [Math]::Min($found.Count, 2500)
+$skipTypes = @("ControlType.Pane","ControlType.Group","ControlType.Custom","ControlType.Document","ControlType.Image","ControlType.Separator","ControlType.ScrollBar","ControlType.Header","ControlType.HeaderItem","ControlType.Window")
+"#;
+
+#[cfg(windows)]
+const UIA_FILTER_CHECK_PS: &str = r#"
+  $rect = $c.Current.BoundingRectangle
+  if ($rect.IsEmpty -or $rect.Width -le 0 -or $rect.Height -le 0) { continue }
+  $ct = [string]$c.Current.ControlType.ProgrammaticName
+  $nm = ([string]$c.Current.Name).Trim()
+  $aid = ([string]$c.Current.AutomationId).Trim()
+  if ([string]::IsNullOrEmpty($nm) -and ($skipTypes -contains $ct)) { continue }
+  if ([string]::IsNullOrEmpty($nm) -and [string]::IsNullOrEmpty($aid) -and $ct -ne "ControlType.Edit") { continue }
+"#;
+
+#[cfg(windows)]
+const UIA_OBSERVE_SCRIPT_BODY: &str = r#"
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, System.Drawing, System.Windows.Forms
 $hwnd = [IntPtr]::new([int64]$env:_WCX_UIA_HWND)
 $shot = $env:_WCX_UIA_SHOT
@@ -1171,15 +1215,16 @@ $cond = [System.Windows.Automation.Condition]::TrueCondition
 $found = $el.FindAll([System.Windows.Automation.TreeScope]::Descendants, $cond)
 $items = @()
 $idx = 1
-for ($i = 0; $i -lt [Math]::Min($found.Count, 80); $i++) {
+__HEADER__
+for ($i = 0; $i -lt $maxScan -and $idx -le 400; $i++) {
   $c = $found.Item($i)
-  $rect = $c.Current.BoundingRectangle
-  if ($rect.IsEmpty) { continue }
+__CHECK__
+  if ($nm.Length -gt 300) { $nm = $nm.Substring(0, 300) }
   $items += [pscustomobject]@{
     ref_id = "u$idx"
-    automation_id = [string]$c.Current.AutomationId
-    control_type = [string]$c.Current.ControlType.ProgrammaticName
-    name = [string]$c.Current.Name
+    automation_id = $aid
+    control_type = $ct
+    name = $nm
     bounds = @([int]$rect.Left, [int]$rect.Top, [int]$rect.Right, [int]$rect.Bottom)
   }
   $idx++
@@ -1196,6 +1241,88 @@ if (-not $wrect.IsEmpty -and $wrect.Width -gt 0 -and $wrect.Height -gt 0) {
 }
 $items | ConvertTo-Json -Compress -Depth 3
 "#;
+
+#[cfg(windows)]
+const UIA_ACTION_SCRIPT_BODY: &str = r#"
+Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, System.Windows.Forms
+Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+public static class WcxInput {
+  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
+  [DllImport("user32.dll")] public static extern bool SetCursorPos(int X, int Y);
+  [DllImport("user32.dll")] public static extern void mouse_event(uint dwFlags, int dx, int dy, int dwData, UIntPtr dwExtraInfo);
+}
+"@
+$mode = $env:_WCX_UIA_MODE
+$hwnd = [IntPtr]::new([int64]$env:_WCX_UIA_HWND)
+switch ($mode) {
+  "focus_window" { [void][WcxInput]::SetForegroundWindow($hwnd) }
+  "click_point" {
+    $x = [int]$env:_WCX_UIA_X
+    $y = [int]$env:_WCX_UIA_Y
+    [void][WcxInput]::SetCursorPos($x, $y)
+    [WcxInput]::mouse_event(0x0002, 0, 0, 0, [UIntPtr]::Zero)
+    [WcxInput]::mouse_event(0x0004, 0, 0, 0, [UIntPtr]::Zero)
+    if ($env:_WCX_UIA_DOUBLE -eq "true") {
+      [WcxInput]::mouse_event(0x0002, 0, 0, 0, [UIntPtr]::Zero)
+      [WcxInput]::mouse_event(0x0004, 0, 0, 0, [UIntPtr]::Zero)
+    }
+  }
+  "scroll" {
+    [WcxInput]::mouse_event(0x0800, 0, 0, [int]$env:_WCX_UIA_DELTA_Y, [UIntPtr]::Zero)
+  }
+  "hotkey" {
+    [System.Windows.Forms.SendKeys]::SendWait($env:_WCX_UIA_KEYS)
+  }
+  default {
+    $el = [System.Windows.Automation.AutomationElement]::FromHandle($hwnd)
+    $found = $el.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
+    $idx = 1
+    $target = $null
+__HEADER__
+    for ($i = 0; $i -lt $maxScan -and $idx -le 400; $i++) {
+      $c = $found.Item($i)
+__CHECK__
+      if ("u$idx" -eq $env:_WCX_UIA_REF_ID) { $target = $c; break }
+      $idx++
+    }
+    if ($null -eq $target) { throw "UIA element ref not found" }
+    if ($mode -eq "invoke_ref") {
+      $pat = $null
+      if ($target.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$pat)) {
+        $pat.Invoke()
+      } elseif ($target.TryGetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern, [ref]$pat)) {
+        $pat.Select()
+      } else {
+        $r = $target.Current.BoundingRectangle
+        if ($r.IsEmpty -or $r.Width -le 0 -or $r.Height -le 0) { throw "UIA element has empty bounds" }
+        $cx = [int]($r.Left + ($r.Width / 2))
+        $cy = [int]($r.Top + ($r.Height / 2))
+        [void][WcxInput]::SetCursorPos($cx, $cy)
+        [WcxInput]::mouse_event(0x0002, 0, 0, 0, [UIntPtr]::Zero)
+        [WcxInput]::mouse_event(0x0004, 0, 0, 0, [UIntPtr]::Zero)
+      }
+    } elseif ($mode -eq "set_text_ref") {
+      $target.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).SetValue($env:_WCX_UIA_TEXT)
+    }
+  }
+}
+"#;
+
+    #[cfg(windows)]
+    async fn capture_uia_and_screenshot(
+        &self,
+        hwnd: u64,
+        process_name: String,
+        window_title: String,
+    ) -> Result<DesktopObservation, String> {
+        let _ = std::fs::create_dir_all(&self.policy.evidence_dir);
+        let obs_id = next_observation_id();
+        let shot_path = self.policy.evidence_dir.join(format!("{obs_id}.png"));
+        let script = Self::UIA_OBSERVE_SCRIPT_BODY
+            .replace("__HEADER__", Self::UIA_FILTER_HEADER_PS)
+            .replace("__CHECK__", Self::UIA_FILTER_CHECK_PS);
         let out = tokio::process::Command::new("powershell.exe")
             .args([
                 "-NoProfile",
@@ -1203,7 +1330,7 @@ $items | ConvertTo-Json -Compress -Depth 3
                 "-ExecutionPolicy",
                 "Bypass",
                 "-Command",
-                script,
+                &script,
             ])
             .env("_WCX_UIA_HWND", hwnd.to_string())
             .env("_WCX_UIA_SHOT", shot_path.display().to_string())
@@ -1379,65 +1506,16 @@ Start-Sleep -Milliseconds 800
             }
             let mode = action.kind_name();
             let mut cmd = tokio::process::Command::new("powershell.exe");
-            let script = r#"
-Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, System.Windows.Forms
-Add-Type @"
-using System;
-using System.Runtime.InteropServices;
-public static class WcxInput {
-  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
-  [DllImport("user32.dll")] public static extern bool SetCursorPos(int X, int Y);
-  [DllImport("user32.dll")] public static extern void mouse_event(uint dwFlags, int dx, int dy, int dwData, UIntPtr dwExtraInfo);
-}
-"@
-$mode = $env:_WCX_UIA_MODE
-$hwnd = [IntPtr]::new([int64]$env:_WCX_UIA_HWND)
-switch ($mode) {
-  "focus_window" { [void][WcxInput]::SetForegroundWindow($hwnd) }
-  "click_point" {
-    $x = [int]$env:_WCX_UIA_X
-    $y = [int]$env:_WCX_UIA_Y
-    [void][WcxInput]::SetCursorPos($x, $y)
-    [WcxInput]::mouse_event(0x0002, 0, 0, 0, [UIntPtr]::Zero)
-    [WcxInput]::mouse_event(0x0004, 0, 0, 0, [UIntPtr]::Zero)
-    if ($env:_WCX_UIA_DOUBLE -eq "true") {
-      [WcxInput]::mouse_event(0x0002, 0, 0, 0, [UIntPtr]::Zero)
-      [WcxInput]::mouse_event(0x0004, 0, 0, 0, [UIntPtr]::Zero)
-    }
-  }
-  "scroll" {
-    [WcxInput]::mouse_event(0x0800, 0, 0, [int]$env:_WCX_UIA_DELTA_Y, [UIntPtr]::Zero)
-  }
-  "hotkey" {
-    [System.Windows.Forms.SendKeys]::SendWait($env:_WCX_UIA_KEYS)
-  }
-  default {
-    $el = [System.Windows.Automation.AutomationElement]::FromHandle($hwnd)
-    $found = $el.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
-    $idx = 1
-    $target = $null
-    for ($i = 0; $i -lt [Math]::Min($found.Count, 80); $i++) {
-      $c = $found.Item($i)
-      if ($c.Current.BoundingRectangle.IsEmpty) { continue }
-      if ("u$idx" -eq $env:_WCX_UIA_REF_ID) { $target = $c; break }
-      $idx++
-    }
-    if ($null -eq $target) { throw "UIA element ref not found" }
-    if ($mode -eq "invoke_ref") {
-      $target.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
-    } elseif ($mode -eq "set_text_ref") {
-      $target.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).SetValue($env:_WCX_UIA_TEXT)
-    }
-  }
-}
-"#;
+            let script = Self::UIA_ACTION_SCRIPT_BODY
+                .replace("__HEADER__", Self::UIA_FILTER_HEADER_PS)
+                .replace("__CHECK__", Self::UIA_FILTER_CHECK_PS);
             cmd.args([
                 "-NoProfile",
                 "-NonInteractive",
                 "-ExecutionPolicy",
                 "Bypass",
                 "-Command",
-                script,
+                &script,
             ])
             .env("_WCX_UIA_MODE", mode)
             .env("_WCX_UIA_HWND", action.expected_hwnd().unwrap_or(0).to_string());
