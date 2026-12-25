@@ -89,9 +89,10 @@ pub fn dump_watchcat_toml(values: &HashMap<&str, &str>) -> String {
 
 /// Merge *updates* into the file at *path* and write it back.
 ///
-/// Existing values are preserved (merge, not replace), so setting just the API
-/// key won't wipe a previously saved `base_url`.  Only [`WRITABLE_KEYS`] are
-/// persisted; others are silently ignored.  Returns the path written.
+/// Existing scalar values and structured TOML tables (`[feedback]`, `[profiles]`,
+/// `[[hooks]]`, `[agent_mail]`, `[browser]`, `[computer]`, etc.) are preserved.
+/// Scalar keys in [`WRITABLE_KEYS`] and dotted keys under `agent_mail.*`,
+/// `browser.*`, and `computer.*` are updated; unknown keys are ignored.
 pub fn write_watchcat_config(
     updates: &HashMap<&str, &str>,
     path: &Path,
@@ -103,7 +104,7 @@ pub fn write_watchcat_config(
         _ => toml::Table::new(),
     };
 
-    // Merge: start from existing writable keys, apply updates on top.
+    // Merge: start from existing writable scalar keys, apply updates on top.
     let mut merged: HashMap<&str, String> = HashMap::new();
     for key in WRITABLE_KEYS {
         if let Some(v) = current
@@ -120,14 +121,133 @@ pub fn write_watchcat_config(
         }
     }
 
-    // Serialize via dump_watchcat_toml (borrows &str).
+    // Preserve existing structured tables/arrays (e.g. [profiles], [[hooks]],
+    // [feedback], [agent_mail], [browser], [computer]).
+    let mut extra_tables = toml::Table::new();
+    for (key, val) in &current {
+        if !WRITABLE_KEYS.contains(&key.as_str())
+            && matches!(val, toml::Value::Table(_) | toml::Value::Array(_))
+        {
+            extra_tables.insert(key.clone(), val.clone());
+        }
+    }
+    apply_structured_section_updates(&mut extra_tables, updates);
+
+    // Serialize via dump_watchcat_toml (borrows &str) and append tables cleanly.
     let str_map: HashMap<&str, &str> = merged.iter().map(|(k, v)| (*k, v.as_str())).collect();
-    let text = dump_watchcat_toml(&str_map);
+    let mut text = dump_watchcat_toml(&str_map);
+    if !extra_tables.is_empty() {
+        let tables_text = toml::to_string_pretty(&toml::Value::Table(extra_tables))
+            .map_err(|err| std::io::Error::other(format!("failed to serialize TOML tables: {err}")))?;
+        if !tables_text.trim().is_empty() {
+            text.push('\n');
+            text.push_str(&tables_text);
+            if !text.ends_with('\n') {
+                text.push('\n');
+            }
+        }
+    }
 
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
     std::fs::write(path, text)
+}
+
+fn parse_csv_list(raw: &str, lowercase_ascii: bool) -> Vec<toml::Value> {
+    raw.split([',', '\n', '\r'])
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            if lowercase_ascii {
+                toml::Value::String(s.to_ascii_lowercase())
+            } else {
+                toml::Value::String(s.to_lowercase())
+            }
+        })
+        .collect()
+}
+
+fn apply_structured_section_updates(
+    extra_tables: &mut toml::Table,
+    updates: &HashMap<&str, &str>,
+) {
+    let ensure_table = |tables: &mut toml::Table, section: &str| -> &mut toml::Table {
+        let entry = tables
+            .entry(section.to_string())
+            .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+        if !entry.is_table() {
+            *entry = toml::Value::Table(toml::Table::new());
+        }
+        entry.as_table_mut().expect("ensured TOML table")
+    };
+
+    for (key, raw_val) in updates {
+        let Some((section, field)) = key.split_once('.') else {
+            continue;
+        };
+        let val = raw_val.trim();
+        match (section, field) {
+            ("agent_mail", "enabled" | "require_spf_dkim" | "allow_third_party_send")
+            | ("browser", "enabled")
+            | ("computer", "enabled" | "require_approval") => {
+                if let Ok(b) = val.parse::<bool>() {
+                    ensure_table(extra_tables, section)
+                        .insert(field.to_string(), toml::Value::Boolean(b));
+                }
+            }
+            ("agent_mail", "imap_port" | "smtp_port" | "poll_interval_secs" | "max_attachment_mb")
+            | ("browser", "action_timeout_ms")
+            | ("computer", "physical_preempt_ms" | "action_timeout_ms") => {
+                if let Ok(n) = val.parse::<i64>() {
+                    ensure_table(extra_tables, section)
+                        .insert(field.to_string(), toml::Value::Integer(n));
+                }
+            }
+            (
+                "agent_mail",
+                "preset" | "imap_host" | "smtp_host" | "username" | "password_env"
+                | "digest_schedule",
+            )
+            | ("browser", "cdp_url") => {
+                if !val.is_empty() {
+                    let stored = if field == "preset" {
+                        val.to_ascii_lowercase()
+                    } else {
+                        val.to_string()
+                    };
+                    ensure_table(extra_tables, section)
+                        .insert(field.to_string(), toml::Value::String(stored));
+                }
+            }
+            ("browser", "profile_dir" | "downloads_dir") | ("computer", "evidence_dir") => {
+                let table = ensure_table(extra_tables, section);
+                if val.is_empty() {
+                    table.remove(field);
+                } else {
+                    table.insert(field.to_string(), toml::Value::String(val.to_string()));
+                }
+            }
+            ("agent_mail", "allowed_senders")
+            | (
+                "browser",
+                "allowed_domains" | "denied_domains" | "sensitive_url_patterns",
+            )
+            | ("computer", "allowed_processes" | "blocked_processes") => {
+                ensure_table(extra_tables, section).insert(
+                    field.to_string(),
+                    toml::Value::Array(parse_csv_list(val, true)),
+                );
+            }
+            ("computer", "blocked_title_patterns") => {
+                ensure_table(extra_tables, section).insert(
+                    field.to_string(),
+                    toml::Value::Array(parse_csv_list(val, false)),
+                );
+            }
+            _ => {}
+        }
+    }
 }
 
 // ── tests ─────────────────────────────────────────────────────────────────────
@@ -272,5 +392,106 @@ mod tests {
                 .unwrap(),
             "600"
         );
+    }
+
+    #[test]
+    fn write_preserves_existing_tables_like_profiles_and_hooks() {
+        let tmp = unique_temp_dir("wcx_writer_test_preserve_tables");
+        let target = tmp.join("config.toml");
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(
+            &target,
+            r#"
+api_key = "sk-keep"
+
+[profiles.fast]
+model = "fast-m"
+
+[[hooks]]
+event = "pre_tool"
+command = "echo ok"
+"#,
+        )
+        .unwrap();
+
+        write_watchcat_config(&map(&[("model", "new-model")]), &target).unwrap();
+        let parsed: toml::Value = std::fs::read_to_string(&target).unwrap().parse().unwrap();
+        assert_eq!(parsed["api_key"].as_str(), Some("sk-keep"));
+        assert_eq!(parsed["model"].as_str(), Some("new-model"));
+        assert_eq!(parsed["profiles"]["fast"]["model"].as_str(), Some("fast-m"));
+        assert_eq!(parsed["hooks"][0]["event"].as_str(), Some("pre_tool"));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn write_round_trips_agent_mail_browser_and_computer_sections() {
+        let tmp = unique_temp_dir("wcx_writer_test_automation_sections");
+        let target = tmp.join("config.toml");
+        write_watchcat_config(
+            &map(&[
+                ("api_key", "sk-test"),
+                ("agent_mail.enabled", "true"),
+                ("agent_mail.preset", "qq"),
+                ("agent_mail.imap_host", "imap.qq.com"),
+                ("agent_mail.imap_port", "993"),
+                ("agent_mail.smtp_host", "smtp.qq.com"),
+                ("agent_mail.smtp_port", "465"),
+                ("agent_mail.username", "agent@qq.com"),
+                ("agent_mail.password_env", "WCX_MAIL_PASS"),
+                ("agent_mail.allowed_senders", "Owner@QQ.com, backup@163.com"),
+                ("agent_mail.require_spf_dkim", "true"),
+                ("agent_mail.poll_interval_secs", "45"),
+                ("agent_mail.digest_schedule", "workday_morning"),
+                ("agent_mail.max_attachment_mb", "12"),
+                ("agent_mail.allow_third_party_send", "false"),
+                ("browser.enabled", "true"),
+                ("browser.cdp_url", "http://127.0.0.1:9222"),
+                ("browser.allowed_domains", "Example.COM, docs.rs"),
+                ("browser.denied_domains", "pay.example.com"),
+                ("browser.sensitive_url_patterns", "internal-admin"),
+                ("browser.action_timeout_ms", "20000"),
+                ("computer.enabled", "true"),
+                ("computer.allowed_processes", "Notepad.exe"),
+                ("computer.blocked_processes", "SecretVault.exe"),
+                ("computer.blocked_title_patterns", "机密控制台"),
+                ("computer.physical_preempt_ms", "2500"),
+                ("computer.action_timeout_ms", "18000"),
+                ("computer.require_approval", "true"),
+            ]),
+            &target,
+        )
+        .unwrap();
+
+        let paths = crate::ConfigPaths {
+            deepseek: tmp.join("nope-ds.toml"),
+            codex: tmp.join("nope-cx.toml"),
+            watchcat: target,
+        };
+        let cfg = crate::loader::load_config_impl(
+            crate::Overrides {
+                workspace: Some(tmp.clone()),
+                ..Default::default()
+            },
+            &paths,
+            &HashMap::new(),
+        )
+        .unwrap();
+        cfg.validate().unwrap();
+        assert!(cfg.agent_mail.enabled);
+        assert_eq!(cfg.agent_mail.username, "agent@qq.com");
+        assert_eq!(
+            cfg.agent_mail.allowed_senders,
+            vec!["owner@qq.com", "backup@163.com"]
+        );
+        assert_eq!(cfg.agent_mail.poll_interval_secs, 45);
+        assert!(cfg.browser.enabled);
+        assert_eq!(cfg.browser.allowed_domains, vec!["example.com", "docs.rs"]);
+        assert_eq!(cfg.browser.action_timeout_ms, 20_000);
+        assert!(cfg.computer.enabled);
+        assert_eq!(cfg.computer.allowed_processes, vec!["notepad.exe"]);
+        assert_eq!(cfg.computer.blocked_title_patterns, vec!["机密控制台"]);
+        assert_eq!(cfg.computer.physical_preempt_ms, 2_500);
+        assert!(cfg.computer.require_approval);
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

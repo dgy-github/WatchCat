@@ -1629,6 +1629,9 @@ pub struct Settings {
     available_models: Vec<String>,
     sandbox_modes: Vec<String>,
     approval_policies: Vec<String>,
+    agent_mail: wcx_config::AgentMailConfig,
+    browser: wcx_config::BrowserConfig,
+    computer: wcx_config::ComputerConfig,
 }
 
 fn settings_from_config(cfg: &Config) -> Settings {
@@ -1695,6 +1698,9 @@ fn settings_from_config(cfg: &Config) -> Settings {
             .iter()
             .map(|s| s.to_string())
             .collect(),
+        agent_mail: cfg.agent_mail.clone(),
+        browser: cfg.browser.clone(),
+        computer: cfg.computer.clone(),
     }
 }
 
@@ -1880,6 +1886,101 @@ fn validate_orchestrator_setting_updates(updates: &HashMap<String, String>) -> R
                 return Err(format!("{key}必须是 http(s) URL"));
             }
         }
+    }
+    validate_automation_setting_updates(updates)?;
+    Ok(())
+}
+
+fn is_loopback_http_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let rest = if let Some(r) = trimmed.strip_prefix("http://") {
+        r
+    } else if let Some(r) = trimmed.strip_prefix("https://") {
+        r
+    } else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = if let Some(bracketed) = authority.strip_prefix('[') {
+        bracketed.split(']').next().unwrap_or("")
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1"
+}
+
+fn validate_automation_setting_updates(updates: &HashMap<String, String>) -> Result<(), String> {
+    for key in [
+        "agent_mail.enabled",
+        "agent_mail.require_spf_dkim",
+        "agent_mail.allow_third_party_send",
+        "browser.enabled",
+        "computer.enabled",
+        "computer.require_approval",
+    ] {
+        if let Some(raw) = updates.get(key) {
+            if !matches!(raw.trim(), "true" | "false") {
+                return Err(format!("{key} 必须是 true 或 false"));
+            }
+        }
+    }
+    if let Some(raw) = updates.get("agent_mail.preset") {
+        let preset = raw.trim().to_ascii_lowercase();
+        if !wcx_config::VALID_AGENT_MAIL_PRESETS.contains(&preset.as_str()) {
+            return Err("agent_mail.preset 必须是 qq / 163 / gmail / custom".into());
+        }
+    }
+    for (key, label, min, max) in [
+        ("agent_mail.imap_port", "IMAP 端口", 1i64, 65_535i64),
+        ("agent_mail.smtp_port", "SMTP 端口", 1, 65_535),
+        ("agent_mail.poll_interval_secs", "邮箱轮询间隔", 5, 86_400),
+        ("agent_mail.max_attachment_mb", "附件上限(MB)", 1, 100),
+        ("browser.action_timeout_ms", "浏览器动作超时(ms)", 500, 120_000),
+        ("computer.physical_preempt_ms", "键鼠抢占窗口(ms)", 200, 60_000),
+        ("computer.action_timeout_ms", "桌面动作超时(ms)", 500, 120_000),
+    ] {
+        if let Some(raw) = updates.get(key) {
+            let value = raw
+                .trim()
+                .parse::<i64>()
+                .map_err(|_| format!("{label}必须是 {min}–{max} 的整数"))?;
+            if !(min..=max).contains(&value) {
+                return Err(format!("{label}必须在 {min}–{max} 之间，当前为 {value}"));
+            }
+        }
+    }
+    if updates.get("agent_mail.enabled").map(String::as_str) == Some("true") {
+        if updates
+            .get("agent_mail.username")
+            .is_none_or(|s| s.trim().is_empty())
+        {
+            return Err("启用 Agent Mail 时必须填写邮箱地址 (username)".into());
+        }
+        if updates
+            .get("agent_mail.password_env")
+            .is_none_or(|s| s.trim().is_empty())
+        {
+            return Err("启用 Agent Mail 时必须填写授权码环境变量名 (password_env)".into());
+        }
+        let has_sender = updates.get("agent_mail.allowed_senders").is_some_and(|s| {
+            s.split([',', '\n', '\r'])
+                .any(|item| !item.trim().is_empty())
+        });
+        if !has_sender {
+            return Err("启用 Agent Mail 时至少需要一个发件人白名单 (allowed_senders)".into());
+        }
+    }
+    if let Some(raw) = updates.get("browser.cdp_url") {
+        let value = raw.trim();
+        let enabled = updates.get("browser.enabled").map(String::as_str) == Some("true");
+        if (!value.is_empty() || enabled) && !is_loopback_http_url(value) {
+            return Err(
+                "browser.cdp_url 必须是仅限本机回环地址的 http(s) URL（127.0.0.1 / localhost / [::1]）"
+                    .into(),
+            );
+        }
+    } else if updates.get("browser.enabled").map(String::as_str) == Some("true") {
+        return Err("启用 Browser Use 时必须填写本机回环 cdp_url".into());
     }
     Ok(())
 }
@@ -5832,6 +5933,58 @@ mod tests {
         persist_validated_settings(&updates, &path).unwrap();
         let persisted = fs::read_to_string(&path).unwrap();
         assert!(persisted.contains("jev_mode = \"enforce\""), "{persisted}");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn settings_snapshot_includes_agent_mail_browser_and_computer() {
+        let cfg = Config::default();
+        let settings = settings_from_config(&cfg);
+        assert!(!settings.agent_mail.enabled);
+        assert_eq!(settings.agent_mail.preset, "qq");
+        assert!(!settings.browser.enabled);
+        assert_eq!(settings.browser.cdp_url, "http://127.0.0.1:9222");
+        assert!(!settings.computer.enabled);
+        assert!(settings.computer.require_approval);
+    }
+
+    #[test]
+    fn persist_validated_settings_saves_automation_sections_and_rejects_invalid_endpoints() {
+        let root = unique_test_dir("automation-settings-validation");
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("config.toml");
+        fs::write(&path, b"model = \"known-model\"\n").unwrap();
+
+        let bad_remote_cdp = HashMap::from([
+            ("browser.enabled".into(), "true".into()),
+            ("browser.cdp_url".into(), "http://evil.example:9222".into()),
+        ]);
+        assert!(persist_validated_settings(&bad_remote_cdp, &path).is_err());
+
+        let bad_mail = HashMap::from([
+            ("agent_mail.enabled".into(), "true".into()),
+            ("agent_mail.username".into(), "bot@qq.com".into()),
+            ("agent_mail.password_env".into(), "WCX_MAIL_PASS".into()),
+            ("agent_mail.allowed_senders".into(), "".into()),
+        ]);
+        assert!(persist_validated_settings(&bad_mail, &path).is_err());
+
+        let valid = HashMap::from([
+            ("agent_mail.enabled".into(), "true".into()),
+            ("agent_mail.preset".into(), "qq".into()),
+            ("agent_mail.username".into(), "bot@qq.com".into()),
+            ("agent_mail.password_env".into(), "WCX_MAIL_PASS".into()),
+            ("agent_mail.allowed_senders".into(), "owner@qq.com".into()),
+            ("browser.enabled".into(), "true".into()),
+            ("browser.cdp_url".into(), "http://127.0.0.1:9222".into()),
+            ("computer.enabled".into(), "true".into()),
+            ("computer.require_approval".into(), "true".into()),
+        ]);
+        persist_validated_settings(&valid, &path).unwrap();
+        let persisted = fs::read_to_string(&path).unwrap();
+        assert!(persisted.contains("[agent_mail]"), "{persisted}");
+        assert!(persisted.contains("[browser]"), "{persisted}");
+        assert!(persisted.contains("[computer]"), "{persisted}");
         let _ = fs::remove_dir_all(root);
     }
 

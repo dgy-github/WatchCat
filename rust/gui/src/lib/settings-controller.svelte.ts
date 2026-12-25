@@ -5,6 +5,45 @@ import type { PluginController } from "./plugin-controller.svelte";
 const MODEL_REFRESH_INTERVAL_MS = 60 * 60 * 1000;
 const MODEL_REFRESH_STALE_MS = 10 * 60 * 1000;
 
+export type AgentMailSettings = {
+  enabled: boolean;
+  preset: "qq" | "163" | "gmail" | "custom";
+  imap_host: string;
+  imap_port: number;
+  smtp_host: string;
+  smtp_port: number;
+  username: string;
+  password_env: string;
+  allowed_senders: string[];
+  require_spf_dkim: boolean;
+  poll_interval_secs: number;
+  digest_schedule: string;
+  max_attachment_mb: number;
+  allow_third_party_send: boolean;
+};
+
+export type BrowserSettings = {
+  enabled: boolean;
+  cdp_url: string;
+  profile_dir: string | null;
+  downloads_dir: string | null;
+  allowed_domains: string[];
+  denied_domains: string[];
+  sensitive_url_patterns: string[];
+  action_timeout_ms: number;
+};
+
+export type ComputerSettings = {
+  enabled: boolean;
+  evidence_dir: string | null;
+  allowed_processes: string[];
+  blocked_processes: string[];
+  blocked_title_patterns: string[];
+  physical_preempt_ms: number;
+  action_timeout_ms: number;
+  require_approval: boolean;
+};
+
 export type Settings = {
   model: string; base_url: string; vl_model: string; vl_base_url: string; sandbox_mode: string;
   approval_policy: string; reasoning_effort: string; max_iterations: number; max_tool_calls: number;
@@ -21,6 +60,9 @@ export type Settings = {
   dashscope_token_plan_key_masked: string; has_dashscope_token_plan_key: boolean;
   dashscope_workspace_key_masked: string; has_dashscope_workspace_key: boolean;
   available_models: string[]; sandbox_modes: string[]; approval_policies: string[];
+  agent_mail: AgentMailSettings;
+  browser: BrowserSettings;
+  computer: ComputerSettings;
 };
 export type ConfigLocation = { config_path: string; config_dir: string };
 export type CatalogModel = {
@@ -207,6 +249,47 @@ export class SettingsController {
       alibaba_attachment_parser_enabled: String(settings.alibaba_attachment_parser_enabled),
       price_in: String(settings.price_in), price_out: String(settings.price_out), price_currency: settings.price_currency,
     };
+    const joinCsv = (items: string[] | undefined): string =>
+      (items ?? []).map((item) => item.trim()).filter(Boolean).join(", ");
+    const mail = settings.agent_mail;
+    if (mail) {
+      updates["agent_mail.enabled"] = String(Boolean(mail.enabled));
+      updates["agent_mail.preset"] = (mail.preset || "qq").trim();
+      updates["agent_mail.imap_host"] = (mail.imap_host || "").trim();
+      updates["agent_mail.imap_port"] = String(Number(mail.imap_port) || 993);
+      updates["agent_mail.smtp_host"] = (mail.smtp_host || "").trim();
+      updates["agent_mail.smtp_port"] = String(Number(mail.smtp_port) || 465);
+      updates["agent_mail.username"] = (mail.username || "").trim();
+      updates["agent_mail.password_env"] = (mail.password_env || "WCX_MAIL_PASS").trim();
+      updates["agent_mail.allowed_senders"] = joinCsv(mail.allowed_senders);
+      updates["agent_mail.require_spf_dkim"] = String(Boolean(mail.require_spf_dkim));
+      updates["agent_mail.poll_interval_secs"] = String(Number(mail.poll_interval_secs) || 30);
+      updates["agent_mail.digest_schedule"] = (mail.digest_schedule || "workday_morning").trim();
+      updates["agent_mail.max_attachment_mb"] = String(Number(mail.max_attachment_mb) || 10);
+      updates["agent_mail.allow_third_party_send"] = String(Boolean(mail.allow_third_party_send));
+    }
+    const browser = settings.browser;
+    if (browser) {
+      updates["browser.enabled"] = String(Boolean(browser.enabled));
+      updates["browser.cdp_url"] = (browser.cdp_url || "http://127.0.0.1:9222").trim();
+      updates["browser.profile_dir"] = (browser.profile_dir ?? "").trim();
+      updates["browser.downloads_dir"] = (browser.downloads_dir ?? "").trim();
+      updates["browser.allowed_domains"] = joinCsv(browser.allowed_domains);
+      updates["browser.denied_domains"] = joinCsv(browser.denied_domains);
+      updates["browser.sensitive_url_patterns"] = joinCsv(browser.sensitive_url_patterns);
+      updates["browser.action_timeout_ms"] = String(Number(browser.action_timeout_ms) || 15000);
+    }
+    const computer = settings.computer;
+    if (computer) {
+      updates["computer.enabled"] = String(Boolean(computer.enabled));
+      updates["computer.evidence_dir"] = (computer.evidence_dir ?? "").trim();
+      updates["computer.allowed_processes"] = joinCsv(computer.allowed_processes);
+      updates["computer.blocked_processes"] = joinCsv(computer.blocked_processes);
+      updates["computer.blocked_title_patterns"] = joinCsv(computer.blocked_title_patterns);
+      updates["computer.physical_preempt_ms"] = String(Number(computer.physical_preempt_ms) || 2000);
+      updates["computer.action_timeout_ms"] = String(Number(computer.action_timeout_ms) || 15000);
+      updates["computer.require_approval"] = String(Boolean(computer.require_approval));
+    }
     if (this.apiKeyInput.trim()) updates.api_key = this.apiKeyInput.trim();
     if (this.deepseekApiKeyInput.trim()) updates.deepseek_api_key = this.deepseekApiKeyInput.trim();
     if (this.yunmoApiKeyInput.trim()) updates.yunmo_api_key = this.yunmoApiKeyInput.trim();
