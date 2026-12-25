@@ -333,6 +333,107 @@ mod tests {
         assert!(names.contains(&"deploy".to_string()));
     }
 
+    #[tokio::test]
+    async fn tool_search_chinese_queries_recall_browser_computer_and_code_tools() {
+        let ws = tmp_ws("tool_search_cjk");
+        let ctx = ToolContext::new(ws.clone(), SandboxPolicy::new(WORKSPACE_WRITE, &ws));
+        let mut reg = ToolRegistry::empty(ctx);
+        reg.register(Box::new(ToolSearchTool));
+        reg.register(Box::new(NamedTool(
+            "browser_observe",
+            "Observe active controlled browser page",
+        )));
+        reg.register(Box::new(NamedTool(
+            "browser_downloads",
+            "List isolated browser downloads",
+        )));
+        reg.register(Box::new(NamedTool(
+            "computer_act",
+            "Perform guarded desktop window click via UIA",
+        )));
+        reg.register(Box::new(NamedTool(
+            "lsp",
+            "Query symbol definitions and references",
+        )));
+        reg.register(Box::new(NamedTool(
+            "shell",
+            "Run build, compile, and test commands",
+        )));
+
+        let web_out = reg
+            .execute("tool_search", &json!({"query": "帮我打开网页下载报表"}))
+            .await;
+        assert!(web_out.contains("browser_observe"), "{web_out}");
+        assert!(web_out.contains("browser_downloads"), "{web_out}");
+
+        let desktop_out = reg
+            .execute("tool_search", &json!({"query": "截取桌面窗口并点击"}))
+            .await;
+        assert!(desktop_out.contains("computer_act"), "{desktop_out}");
+
+        let lsp_out = reg
+            .execute("tool_search", &json!({"query": "查找符号定义"}))
+            .await;
+        assert!(lsp_out.contains("lsp"), "{lsp_out}");
+
+        let shell_out = reg
+            .execute("tool_search", &json!({"query": "运行编译测试命令"}))
+            .await;
+        assert!(shell_out.contains("shell"), "{shell_out}");
+    }
+
+    #[tokio::test]
+    async fn tool_search_supports_offset_and_page_pagination() {
+        let ws = tmp_ws("tool_search_pagination");
+        let ctx = ToolContext::new(ws.clone(), SandboxPolicy::new(WORKSPACE_WRITE, &ws));
+        let mut reg = ToolRegistry::empty(ctx);
+        reg.register(Box::new(ToolSearchTool));
+        for i in 1..=10 {
+            let name = Box::leak(format!("report_{i:02}").into_boxed_str());
+            reg.register(Box::new(NamedTool(name, "generate summary report")));
+        }
+
+        let page1 = reg
+            .execute(
+                "tool_search",
+                &json!({"query": "report", "max_results": 4}),
+            )
+            .await;
+        assert!(page1.contains("showing 1-4 of 10, page 1/3"), "{page1}");
+        assert!(page1.contains("offset=4 or page=2"), "{page1}");
+        assert_eq!(reg.ctx.tool_hints.borrow().len(), 4);
+
+        let page2 = reg
+            .execute(
+                "tool_search",
+                &json!({"query": "report", "max_results": 4, "page": 2}),
+            )
+            .await;
+        assert!(page2.contains("showing 5-8 of 10, page 2/3"), "{page2}");
+        assert!(page2.contains("report_05"), "{page2}");
+        assert!(!page2.contains("report_01"), "{page2}");
+        assert_eq!(reg.ctx.tool_hints.borrow().len(), 8);
+
+        let page3 = reg
+            .execute(
+                "tool_search",
+                &json!({"query": "report", "max_results": 4, "offset": 8}),
+            )
+            .await;
+        assert!(page3.contains("showing 9-10 of 10, page 3/3"), "{page3}");
+        assert!(!page3.contains("More results available"), "{page3}");
+        assert_eq!(reg.ctx.tool_hints.borrow().len(), 10);
+
+        let empty_page = reg
+            .execute(
+                "tool_search",
+                &json!({"query": "report", "max_results": 4, "offset": 20}),
+            )
+            .await;
+        assert!(empty_page.contains("No more tools matching"), "{empty_page}");
+        assert_eq!(reg.ctx.tool_hints.borrow().len(), 10);
+    }
+
     #[test]
     fn mixed_harness_task_exposes_lsp_background_and_terminal_tools() {
         let ws = tmp_ws("mixed_harness_visibility");
