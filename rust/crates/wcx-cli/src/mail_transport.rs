@@ -21,9 +21,10 @@ use rustls_pki_types::ServerName;
 use serde_json::Value;
 use wcx_config::AgentMailConfig;
 use wcx_core::{
-    extract_email_address, format_rfc5322_outbound, parse_raw_inbound_mail, strip_html_tags,
-    strip_quoted_reply, validate_outbound_report, InboundMailMessage, MailAttachmentRef,
-    MailEgressTransport, MailIngressTransport, OutboundMailReport,
+    extract_email_address, extract_quoted_correlation_refs, format_rfc5322_outbound,
+    parse_raw_inbound_mail, strip_html_tags, strip_quoted_reply, validate_outbound_report,
+    InboundMailMessage, MailAttachmentRef, MailEgressTransport, MailIngressTransport,
+    OutboundMailReport,
 };
 
 const IO_TIMEOUT: Duration = Duration::from_secs(15);
@@ -623,11 +624,13 @@ pub(crate) fn parse_agently_read_json(
         .get("body_format")
         .and_then(Value::as_str)
         .unwrap_or("plain");
-    let text_body = if body_format.eq_ignore_ascii_case("html") {
-        strip_quoted_reply(&strip_html_tags(raw_body))
+    let full_plain = if body_format.eq_ignore_ascii_case("html") {
+        strip_html_tags(raw_body)
     } else {
-        strip_quoted_reply(raw_body)
+        raw_body.to_string()
     };
+    let references = extract_quoted_correlation_refs(&full_plain);
+    let text_body = strip_quoted_reply(&full_plain);
     let attachments = data
         .get("attachments")
         .and_then(Value::as_array)
@@ -672,7 +675,7 @@ pub(crate) fn parse_agently_read_json(
         uid: 0,
         message_id,
         in_reply_to: None,
-        references: Vec::new(),
+        references,
         from,
         subject,
         text_body,
@@ -1117,5 +1120,31 @@ mod tests {
             LiveMailTransport::from_config(qq_cfg),
             LiveMailTransport::ImapSmtp(_)
         ));
+    }
+
+    #[test]
+    fn agently_read_extracts_quoted_thread_and_draft_refs_into_references() {
+        let read_json = r#"{
+            "ok": true,
+            "data": {
+                "message_id": "msg_reply_42",
+                "from": {"email": "2537676793@qq.com", "name": "Owner"},
+                "subject": "Re: 任务进展",
+                "body_format": "HTML",
+                "body": "继续排查<br><p>---原始邮件---</p><p>[WCX-THREAD:mail-42]</p>",
+                "created_at": "2026-12-25T03:45:00Z",
+                "attachments": []
+            }
+        }"#;
+        let msg = parse_agently_read_json(read_json, 0).unwrap();
+        assert_eq!(msg.text_body, "继续排查");
+        assert_eq!(msg.references, vec!["wcx-thread:mail-42".to_string()]);
+        assert_eq!(
+            wcx_core::classify_mail_command(&wcx_core::AgentMailState::default(), &msg),
+            wcx_core::MailCommandKind::ReplyToThread {
+                thread_id: "mail-42".into(),
+                instruction: "继续排查".into(),
+            }
+        );
     }
 }

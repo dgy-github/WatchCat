@@ -386,3 +386,50 @@ fn admit_inbound_mail_supports_agently_cli_without_raw_spf_header_while_enforcin
         }
     ));
 }
+
+#[test]
+fn quoted_wcx_thread_marker_routes_reply_without_in_reply_to_header() {
+    let raw = "Message-ID: <reply-1@qq.com>\r\n\
+From: \"Owner\" <owner@qq.com>\r\n\
+Subject: Re: 任务进展\r\n\
+Authentication-Results: mx.qq.com; spf=pass\r\n\
+Content-Type: text/plain; charset=\"UTF-8\"\r\n\
+\r\n\
+继续补充第二章\r\n\
+--- 原始邮件 ---\r\n\
+> 已完成第一章\r\n\
+> [WCX-THREAD:mail-abc123]\r\n";
+    let msg = parse_raw_inbound_mail(11, raw.as_bytes(), 1_798_170_000_000).unwrap();
+    assert_eq!(msg.text_body, "继续补充第二章");
+    assert!(msg.references.contains(&"wcx-thread:mail-abc123".to_string()));
+    assert_eq!(
+        classify_mail_command(&AgentMailState::default(), &msg),
+        MailCommandKind::ReplyToThread {
+            thread_id: "mail-abc123".into(),
+            instruction: "继续补充第二章".into(),
+        }
+    );
+}
+
+#[test]
+fn quoted_wcx_draft_marker_routes_approval_without_subject_tag() {
+    let raw = "Message-ID: <reply-2@qq.com>\r\n\
+From: \"Owner\" <owner@qq.com>\r\n\
+Subject: Re: 巡检草稿\r\n\
+Authentication-Results: mx.qq.com; spf=pass\r\n\
+Content-Type: text/plain; charset=\"UTF-8\"\r\n\
+\r\n\
+同意\r\n\
+--- 原始邮件 ---\r\n\
+> 请确认 [WCX-DRAFT:drf-99]\r\n";
+    let msg = parse_raw_inbound_mail(12, raw.as_bytes(), 1_798_170_000_000).unwrap();
+    assert_eq!(msg.text_body, "同意");
+    assert!(msg.references.contains(&"wcx-draft:drf-99".to_string()));
+    assert_eq!(
+        classify_mail_command(&AgentMailState::default(), &msg),
+        MailCommandKind::DraftDecision {
+            draft_id: "drf-99".into(),
+            decision: DraftDecision::Approve,
+        }
+    );
+}

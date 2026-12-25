@@ -323,7 +323,8 @@ pub trait ComputerController {
 | **Phase 3B** | **全局个人画像 & 三层记忆 & 动态阀门**：`~/.watchcat/profile.toml`、`memory_global.sqlite`、`DeliveryPosture` 接入运行时、PA 分类词表 | ✅ 已完成 (`a814a68` / `71a320b`) | 显式画像优先覆盖；隐式习惯 `<3` 次绝不晋升；全 11 crate CI 绿灯通过 |
 | **Phase 4A** | **Browser Use（CDP）控制器**：独立 Profile、域名策略、观察绑定、防重复提交、下载隔离、证据截图 | ✅ 已完成 (`b07902b` / `551de33`) | 人工模拟页面跳转/弹窗时 100% 拒绝盲点；支付/OAuth 页自动暂停转 `L1`；`TriggerWake` 禁用 `browser_act`；CI 全绿 |
 | **Phase 4B** | **Computer Use（Windows UIA）控制器 + P0-2 Recon Pass**：原生控件树操作、物理键鼠抢占、黑名单窗口拦截、Orchestrator 预探路 | ✅ 已完成 (`fd14706`) | 触发物理鼠标/键盘后毫秒级暂停；焦点切换/审批过期 100% 拒绝执行；完成后必附硬证据；`Orchestrator` 具备只读预探路 |
-| **收尾增强** | **GUI 配置页 & 认知回路审计闭环**：`[agent_mail]`/`[browser]`/`[computer]` GUI 设置页（`21181d7`）、P0-1 动态尾窗（`1832dc7`）、P1-3 中文 `tool_search` 分页（`a22959a`）、P1-4 历史输出分代归档（`f747996`）、P2-5 可插拔 `DeliverableValidator`（`57d44e1`）与 `LanguageChecker` 钩子 | ✅ 已完成 (本轮) | `protocol:check` / `typecheck` / `vite build` / Rust 单测全绿；`turn.rs` 脱离 PDF 与 Python 硬编码，支持注册/卸载自定义交付物校验器与语言检查器 |
+| **收尾增强** | **GUI 配置页 & 认知回路审计闭环**：`[agent_mail]`/`[browser]`/`[computer]` GUI 设置页（`21181d7`）、P0-1 动态尾窗（`1832dc7`）、P1-3 中文 `tool_search` 分页（`a22959a`）、P1-4 历史输出分代归档（`f747996`）、P2-5 可插拔 `DeliverableValidator`（`57d44e1`）与 `LanguageChecker`（`3940507`）钩子 | ✅ 已完成 | `protocol:check` / `typecheck` / `vite build` / Rust 单测全绿；`turn.rs` 脱离 PDF 与 Python 硬编码，支持注册/卸载自定义交付物校验器与语言检查器 |
+| **实机联调与 Agent Mail CLI** | **三链路实机冒烟 & `agently_cli` OAuth 接入**：[smoke-live.py](../scripts/smoke-live.py)（隔离端口 CDP、只读 UIA、QQ IMAP/SMTP TLS、只读 `agently-cli`）、CI 上传 `wcx.exe` 产物（`03d0495`）、`preset = "agently_cli"` 传输后端（`098db5a`）与引用块 `[WCX-THREAD:id]` / `[WCX-DRAFT:id]` 多轮关联 | ✅ 已完成 (本轮) | `direnjie@agent.qq.com` 实机收发闭环通过；四项本机冒烟脚本与全 3 个 CI job 绿灯，可下载含 `agently_cli` 的 `wcx.exe` |
 
 ---
 

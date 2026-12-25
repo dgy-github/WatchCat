@@ -945,11 +945,21 @@ async fn execute_mail_task(
     if !staged_draft_ids.is_empty() {
         body_lines.push(String::new());
         body_lines.push("---".to_string());
+        let draft_tag = first_draft_id
+            .as_deref()
+            .map(|id| format!(" [WCX-DRAFT:{id}]"))
+            .unwrap_or_default();
         body_lines.push(format!(
-            "已暂存 {} 份待确认草稿：{}。直接回复本邮件“同意”或“忽略 [原因]”即可结算。",
+            "已暂存 {} 份待确认草稿：{}{}。直接回复本邮件“同意”或“忽略 [原因]”即可结算。",
             staged_draft_ids.len(),
-            staged_draft_ids.join(", ")
+            staged_draft_ids.join(", "),
+            draft_tag
         ));
+    }
+    let thread_marker = format!("[WCX-THREAD:{}]", thread_id.as_str());
+    if !body_lines.iter().any(|line| line.contains(&thread_marker)) {
+        body_lines.push(String::new());
+        body_lines.push(thread_marker);
     }
 
     let reply_subject = if origin_subject.trim().is_empty() {

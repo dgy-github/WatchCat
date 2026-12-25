@@ -21,6 +21,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import socket
 import ssl
 import struct
@@ -736,13 +737,81 @@ def smoke_mail() -> dict:
     return result
 
 
+def smoke_agently() -> dict:
+    """Strictly read-only smoke check for the local agently-cli OAuth session."""
+    t0 = time.perf_counter()
+    override = os.environ.get("WATCHCAT_AGENTLY_CLI_BIN", "").strip()
+    candidates = [override] if override else (
+        ["agently-cli.cmd", "agently-cli"] if os.name == "nt" else ["agently-cli"]
+    )
+    cli_bin = next((shutil.which(name) for name in candidates if name and shutil.which(name)), None)
+    if not cli_bin:
+        return {"status": "skip", "reason": "agently-cli not installed"}
+
+    def run_json(cmd_args: list[str]) -> tuple[int, dict | None, str]:
+        proc = subprocess.run(
+            [cli_bin, *cmd_args],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=20,
+        )
+        raw = proc.stdout.strip()
+        try:
+            parsed = json.loads(raw) if raw else None
+        except json.JSONDecodeError:
+            parsed = None
+        return proc.returncode, parsed, (proc.stderr.strip() or raw)[:300]
+
+    try:
+        rc_me, me, err_me = run_json(["+me"])
+        if rc_me != 0 or not isinstance(me, dict) or me.get("ok") is not True:
+            return {
+                "status": "fail",
+                "error": f"agently-cli +me failed (exit {rc_me}): {err_me}",
+                "elapsed_ms": round((time.perf_counter() - t0) * 1000),
+            }
+        me_data = me.get("data", {}) or {}
+        aliases = me_data.get("aliases", []) or []
+        primary = next((a for a in aliases if a.get("is_primary")), aliases[0] if aliases else {})
+
+        rc_list, lst, err_list = run_json(["message", "+list", "--dir", "inbox", "--limit", "3"])
+        if rc_list != 0 or not isinstance(lst, dict) or lst.get("ok") is not True:
+            return {
+                "status": "fail",
+                "error": f"agently-cli message +list failed (exit {rc_list}): {err_list}",
+                "elapsed_ms": round((time.perf_counter() - t0) * 1000),
+            }
+        items = (lst.get("data", {}) or {}).get("data", []) or []
+        latest = items[0] if items else {}
+
+        return {
+            "status": "pass",
+            "cli_bin": Path(cli_bin).name,
+            "primary_email": primary.get("email"),
+            "scopes": me_data.get("scopes", []),
+            "daily_send_quota": (me_data.get("rate_limits", {}) or {}).get("daily_send_quota"),
+            "inbox_sample_count": len(items),
+            "latest_message_id": latest.get("message_id"),
+            "latest_created_at": latest.get("created_at"),
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000),
+        }
+    except Exception as exc:
+        return {
+            "status": "fail",
+            "error": str(exc),
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000),
+        }
+
+
 def main() -> int:
-    parser = argparse.ArgumentParser(description="WatchCat live smoke test (CDP / UIA / Agent Mail)")
+    parser = argparse.ArgumentParser(description="WatchCat live smoke test (CDP / UIA / Agent Mail / Agently CLI)")
     parser.add_argument(
         "--only",
-        choices=["all", "cdp", "uia", "mail"],
+        choices=["all", "cdp", "uia", "mail", "agently"],
         default="all",
-        help="Run a single integration smoke check or all three",
+        help="Run a single integration smoke check or all four",
     )
     args = parser.parse_args()
 
@@ -753,6 +822,8 @@ def main() -> int:
         report["uia"] = smoke_uia()
     if args.only in ("all", "mail"):
         report["mail"] = smoke_mail()
+    if args.only in ("all", "agently"):
+        report["agently"] = smoke_agently()
 
     print(json.dumps(report, ensure_ascii=False, indent=2))
     failed = any(v.get("status") == "fail" for v in report.values())

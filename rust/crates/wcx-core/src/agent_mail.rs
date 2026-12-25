@@ -510,6 +510,12 @@ pub fn parse_raw_inbound_mail(
     } else {
         body_block.to_string()
     };
+    let mut references = references;
+    for marker in extract_quoted_correlation_refs(&chosen_body) {
+        if !references.iter().any(|existing| existing == &marker) {
+            references.push(marker);
+        }
+    }
 
     Ok(InboundMailMessage {
         uid,
@@ -816,7 +822,7 @@ pub fn admit_inbound_mail(
 pub fn classify_mail_command(state: &AgentMailState, msg: &InboundMailMessage) -> MailCommandKind {
     let clean_body = strip_quoted_reply(&msg.text_body);
 
-    // 1. Draft reply correlation (explicit tag or In-Reply-To/References).
+    // 1. Draft reply correlation (explicit tag, In-Reply-To/References, or quoted marker).
     let draft_id = extract_bracket_tag(&msg.subject, "WCX-DRAFT:")
         .or_else(|| extract_bracket_tag(&clean_body, "WCX-DRAFT:"))
         .or_else(|| {
@@ -825,21 +831,24 @@ pub fn classify_mail_command(state: &AgentMailState, msg: &InboundMailMessage) -
                 msg.in_reply_to.as_deref(),
                 &msg.references,
             )
-        });
+        })
+        .or_else(|| extract_prefixed_ref(&msg.references, "wcx-draft:"));
     if let Some(draft_id) = draft_id {
         let decision = parse_draft_decision(&clean_body);
         return MailCommandKind::DraftDecision { draft_id, decision };
     }
 
-    // 2. Thread reply correlation (explicit tag or In-Reply-To/References).
+    // 2. Thread reply correlation (explicit tag, In-Reply-To/References, or quoted marker).
     let thread_id = extract_bracket_tag(&msg.subject, "WCX-THREAD:")
+        .or_else(|| extract_bracket_tag(&clean_body, "WCX-THREAD:"))
         .or_else(|| {
             lookup_correlation(
                 &state.message_to_thread,
                 msg.in_reply_to.as_deref(),
                 &msg.references,
             )
-        });
+        })
+        .or_else(|| extract_prefixed_ref(&msg.references, "wcx-thread:"));
     if let Some(thread_id) = thread_id {
         let instruction = if clean_body.is_empty() {
             msg.subject.trim().to_string()
@@ -886,6 +895,38 @@ fn lookup_correlation(
         }
     }
     None
+}
+
+fn extract_prefixed_ref(refs: &[String], prefix: &str) -> Option<String> {
+    let lower_prefix = prefix.to_ascii_lowercase();
+    for raw in refs.iter().rev() {
+        let trimmed = raw.trim();
+        if trimmed.len() > lower_prefix.len()
+            && trimmed
+                .get(..lower_prefix.len())
+                .is_some_and(|head| head.to_ascii_lowercase() == lower_prefix)
+        {
+            let value = trimmed[lower_prefix.len()..].trim();
+            if !value.is_empty() {
+                return Some(value.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Extract `[WCX-DRAFT:<id>]` and `[WCX-THREAD:<id>]` correlation markers from
+/// the full (unstripped) email body so mobile clients that omit `In-Reply-To`
+/// or `References` headers still route replies back to the original thread or draft.
+pub fn extract_quoted_correlation_refs(full_text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(draft_id) = extract_bracket_tag(full_text, "WCX-DRAFT:") {
+        out.push(format!("wcx-draft:{draft_id}"));
+    }
+    if let Some(thread_id) = extract_bracket_tag(full_text, "WCX-THREAD:") {
+        out.push(format!("wcx-thread:{thread_id}"));
+    }
+    out
 }
 
 fn extract_bracket_tag(text: &str, prefix: &str) -> Option<String> {

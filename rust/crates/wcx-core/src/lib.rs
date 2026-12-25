@@ -109,7 +109,8 @@ pub use deliverable_validator::{
 };
 pub use agent_mail::{
     admit_inbound_mail, build_digest_mail_report, classify_mail_command, decode_quoted_printable,
-    decode_rfc2047_words, extract_email_address, format_rfc5322_outbound,
+    decode_rfc2047_words, extract_email_address, extract_quoted_correlation_refs,
+    format_rfc5322_outbound,
     list_pending_inbox_draft_summaries, load_agent_mail_state, parse_raw_inbound_mail,
     resolve_inbox_draft_from_mail, save_agent_mail_state, strip_html_tags, strip_quoted_reply,
     validate_outbound_report, AgentMailState, DraftDecision, InboundMailMessage,
