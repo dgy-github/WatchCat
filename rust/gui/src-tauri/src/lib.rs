@@ -6253,11 +6253,12 @@ mod tests {
         fs::write(
             root.join(".wcx").join("inbox").join("drf_1.json"),
             serde_json::json!({
-                "draftId": "drf_1",
+                "draft_id": "drf_1",
                 "channel": "email",
                 "title": "待审草稿",
+                "body": "草稿正文内容",
                 "status": "pending_review",
-                "createdAtMs": 1_798_170_000_000_i64
+                "created_at_ms": 1_798_170_000_000_i64
             })
             .to_string(),
         )
