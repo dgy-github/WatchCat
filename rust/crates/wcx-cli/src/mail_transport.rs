@@ -881,6 +881,53 @@ pub(crate) fn parse_agently_watch_line(
     parse_agently_message_object(msg_obj, now_ms).map(Some)
 }
 
+/// Return `true` only when `body` contains Markdown structure accepted by
+/// `agently-cli message +send --body-format markdown`.
+pub(crate) fn looks_like_agently_markdown(body: &str) -> bool {
+    let lines: Vec<&str> = body.lines().map(str::trim).collect();
+    let non_empty_count = lines.iter().filter(|l| !l.is_empty()).count();
+    let has_heading_with_body = non_empty_count >= 2
+        && lines.iter().any(|l| {
+            let hashes = l.bytes().take_while(|b| *b == b'#').count();
+            (1..=6).contains(&hashes) && l.as_bytes().get(hashes) == Some(&b' ')
+        });
+    if has_heading_with_body {
+        return true;
+    }
+
+    let is_list_item = |line: &str| -> bool {
+        if line.starts_with("- ") || line.starts_with("* ") || line.starts_with("+ ") {
+            return true;
+        }
+        let digits = line.bytes().take_while(|b| b.is_ascii_digit()).count();
+        digits > 0 && line.as_bytes().get(digits) == Some(&b'.') && line.as_bytes().get(digits + 1) == Some(&b' ')
+    };
+    if lines.windows(2).any(|w| is_list_item(w[0]) && is_list_item(w[1])) {
+        return true;
+    }
+
+    let mut fence_start: Option<usize> = None;
+    for (idx, line) in lines.iter().enumerate() {
+        if line.starts_with("```") {
+            if let Some(start) = fence_start.take() {
+                if lines[(start + 1)..idx].iter().any(|inner| !inner.is_empty()) {
+                    return true;
+                }
+            } else {
+                fence_start = Some(idx);
+            }
+        }
+    }
+
+    if lines.iter().any(|l| l.starts_with("> ")) {
+        return true;
+    }
+    if lines.iter().any(|l| l.contains('|') && l.contains("---")) {
+        return true;
+    }
+    false
+}
+
 pub(crate) fn build_agently_egress_args(
     report: &OutboundMailReport,
     recipient: &str,
@@ -895,6 +942,11 @@ pub(crate) fn build_agently_egress_args(
         .flatten()
         .map(str::trim)
         .filter(|id| id.starts_with("msg_"));
+    let body_format = if reply_target.is_none() && body_file_rel.ends_with(".md") {
+        "markdown"
+    } else {
+        "plain"
+    };
     let mut args = if let Some(msg_id) = reply_target {
         vec![
             "message".to_string(),
@@ -904,7 +956,7 @@ pub(crate) fn build_agently_egress_args(
             "--body-file".to_string(),
             body_file_rel.to_string(),
             "--body-format".to_string(),
-            "plain".to_string(),
+            body_format.to_string(),
             "--confirmed".to_string(),
         ]
     } else {
@@ -934,7 +986,7 @@ pub(crate) fn build_agently_egress_args(
             "--body-file".to_string(),
             body_file_rel.to_string(),
             "--body-format".to_string(),
-            "markdown".to_string(),
+            body_format.to_string(),
             "--confirmed".to_string(),
         ]
     };
@@ -1130,17 +1182,32 @@ fn agently_send_blocking(
                 .as_deref()
                 .map(str::trim)
                 .is_some_and(|id| id.starts_with("msg_"));
-        let body_filename = if is_reply_probe {
-            "body.txt"
-        } else {
+        let use_markdown = !is_reply_probe && looks_like_agently_markdown(&report.body_markdown);
+        let body_filename = if use_markdown {
             "body.md"
+        } else {
+            "body.txt"
         };
         let body_rel = format!("./{body_filename}");
         fs::write(tmp_dir.join(body_filename), report.body_markdown.as_bytes())
             .map_err(|err| format!("failed to write temp mail body: {err}"))?;
 
         let (args, _) = build_agently_egress_args(report, &recipient, &body_rel, &attachment_rels);
-        let raw = run_agently_cli(cli_bin, Some(&tmp_dir), &args)?;
+        let raw = match run_agently_cli(cli_bin, Some(&tmp_dir), &args) {
+            Ok(out) => out,
+            Err(err)
+                if use_markdown
+                    && (err.to_ascii_lowercase().contains("markdown")
+                        || err.contains("--body-format plain")) =>
+            {
+                fs::write(tmp_dir.join("body.txt"), report.body_markdown.as_bytes())
+                    .map_err(|write_err| format!("failed to write fallback plain body: {write_err}"))?;
+                let (plain_args, _) =
+                    build_agently_egress_args(report, &recipient, "./body.txt", &attachment_rels);
+                run_agently_cli(cli_bin, Some(&tmp_dir), &plain_args)?
+            }
+            Err(err) => return Err(err),
+        };
         let envelope = check_agently_envelope(&raw, "egress")?;
         Ok(envelope
             .pointer("/data/message_id")
@@ -1399,6 +1466,27 @@ mod tests {
         );
         assert!(args.contains(&"[WCX-DRAFT:drf_42] 巡检草稿".to_string()));
         assert!(args.contains(&"./1_report.pdf".to_string()));
+        assert!(args.contains(&"markdown".to_string()));
+
+        let (plain_args, _) =
+            build_agently_egress_args(&draft_report, "2537676793@qq.com", "./body.txt", &[]);
+        assert!(plain_args.contains(&"plain".to_string()));
+        assert!(!plain_args.contains(&"markdown".to_string()));
+    }
+
+    #[test]
+    fn agently_markdown_detector_distinguishes_plain_confirmations_from_structured_markdown() {
+        assert!(!looks_like_agently_markdown(
+            "已通过邮件采纳草稿「周报」（draft-1）"
+        ));
+        assert!(!looks_like_agently_markdown("# 只有标题没有正文"));
+        assert!(looks_like_agently_markdown("# 标题\n\n正文内容"));
+        assert!(looks_like_agently_markdown("- 第一项\n- 第二项"));
+        assert!(looks_like_agently_markdown("1. 第一项\n2. 第二项"));
+        assert!(looks_like_agently_markdown("```\nlet x = 1;\n```"));
+        assert!(!looks_like_agently_markdown("```\n\n```"));
+        assert!(looks_like_agently_markdown("> 引用说明"));
+        assert!(looks_like_agently_markdown("| a | b |\n| --- | --- |"));
     }
 
     #[test]
