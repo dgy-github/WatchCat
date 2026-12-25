@@ -1927,7 +1927,7 @@ fn validate_automation_setting_updates(updates: &HashMap<String, String>) -> Res
     if let Some(raw) = updates.get("agent_mail.preset") {
         let preset = raw.trim().to_ascii_lowercase();
         if !wcx_config::VALID_AGENT_MAIL_PRESETS.contains(&preset.as_str()) {
-            return Err("agent_mail.preset 必须是 qq / 163 / gmail / custom".into());
+            return Err("agent_mail.preset 必须是 qq / 163 / gmail / agently_cli / custom".into());
         }
     }
     for (key, label, min, max) in [
@@ -1950,15 +1950,19 @@ fn validate_automation_setting_updates(updates: &HashMap<String, String>) -> Res
         }
     }
     if updates.get("agent_mail.enabled").map(String::as_str) == Some("true") {
+        let is_agently_cli = updates
+            .get("agent_mail.preset")
+            .is_some_and(|s| s.trim().eq_ignore_ascii_case("agently_cli"));
         if updates
             .get("agent_mail.username")
             .is_none_or(|s| s.trim().is_empty())
         {
             return Err("启用 Agent Mail 时必须填写邮箱地址 (username)".into());
         }
-        if updates
-            .get("agent_mail.password_env")
-            .is_none_or(|s| s.trim().is_empty())
+        if !is_agently_cli
+            && updates
+                .get("agent_mail.password_env")
+                .is_none_or(|s| s.trim().is_empty())
         {
             return Err("启用 Agent Mail 时必须填写授权码环境变量名 (password_env)".into());
         }
@@ -5985,6 +5989,21 @@ mod tests {
         assert!(persisted.contains("[agent_mail]"), "{persisted}");
         assert!(persisted.contains("[browser]"), "{persisted}");
         assert!(persisted.contains("[computer]"), "{persisted}");
+
+        let agently_cli_valid = HashMap::from([
+            ("agent_mail.enabled".into(), "true".into()),
+            ("agent_mail.preset".into(), "agently_cli".into()),
+            ("agent_mail.username".into(), "direnjie@agent.qq.com".into()),
+            ("agent_mail.password_env".into(), String::new()),
+            ("agent_mail.allowed_senders".into(), "2537676793@qq.com".into()),
+        ]);
+        persist_validated_settings(&agently_cli_valid, &path)
+            .expect("agently_cli preset should persist without password_env");
+        let persisted_agently = fs::read_to_string(&path).unwrap();
+        assert!(
+            persisted_agently.contains("agently_cli"),
+            "{persisted_agently}"
+        );
         let _ = fs::remove_dir_all(root);
     }
 

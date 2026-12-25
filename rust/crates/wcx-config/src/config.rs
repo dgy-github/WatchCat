@@ -66,7 +66,7 @@ pub struct HookConfig {
 }
 
 /// Valid presets for `[agent_mail]` remote IMAP/SMTP transport.
-pub const VALID_AGENT_MAIL_PRESETS: &[&str] = &["qq", "163", "gmail", "custom"];
+pub const VALID_AGENT_MAIL_PRESETS: &[&str] = &["qq", "163", "gmail", "agently_cli", "custom"];
 
 /// Remote Agent Mail configuration (`[agent_mail]` in `~/.watchcat/config.toml`).
 ///
@@ -165,6 +165,11 @@ impl AgentMailConfig {
             "gmail" => Some(("imap.gmail.com", 993, "smtp.gmail.com", 465)),
             _ => None,
         }
+    }
+
+    /// Return `true` when this mailbox uses the Tencent `agently-cli` OAuth transport.
+    pub fn uses_agently_cli(&self) -> bool {
+        self.preset.trim().eq_ignore_ascii_case("agently_cli")
     }
 }
 
@@ -480,27 +485,30 @@ impl Config {
             )));
         }
         if self.agent_mail.enabled {
-            if self.agent_mail.imap_host.trim().is_empty() || self.agent_mail.imap_port == 0 {
-                return Err(ConfigError(
-                    "Invalid agent_mail IMAP endpoint: imap_host must be non-empty and imap_port > 0."
-                        .to_string(),
-                ));
-            }
-            if self.agent_mail.smtp_host.trim().is_empty() || self.agent_mail.smtp_port == 0 {
-                return Err(ConfigError(
-                    "Invalid agent_mail SMTP endpoint: smtp_host must be non-empty and smtp_port > 0."
-                        .to_string(),
-                ));
+            let uses_agently_cli = self.agent_mail.uses_agently_cli();
+            if !uses_agently_cli {
+                if self.agent_mail.imap_host.trim().is_empty() || self.agent_mail.imap_port == 0 {
+                    return Err(ConfigError(
+                        "Invalid agent_mail IMAP endpoint: imap_host must be non-empty and imap_port > 0."
+                            .to_string(),
+                    ));
+                }
+                if self.agent_mail.smtp_host.trim().is_empty() || self.agent_mail.smtp_port == 0 {
+                    return Err(ConfigError(
+                        "Invalid agent_mail SMTP endpoint: smtp_host must be non-empty and smtp_port > 0."
+                            .to_string(),
+                    ));
+                }
+                if self.agent_mail.password_env.trim().is_empty() {
+                    return Err(ConfigError(
+                        "Invalid agent_mail.password_env: must not be empty when agent_mail.enabled = true."
+                            .to_string(),
+                    ));
+                }
             }
             if self.agent_mail.username.trim().is_empty() {
                 return Err(ConfigError(
                     "Invalid agent_mail.username: must not be empty when agent_mail.enabled = true."
-                        .to_string(),
-                ));
-            }
-            if self.agent_mail.password_env.trim().is_empty() {
-                return Err(ConfigError(
-                    "Invalid agent_mail.password_env: must not be empty when agent_mail.enabled = true."
                         .to_string(),
                 ));
             }
@@ -839,5 +847,35 @@ mod tests {
             mutate(&mut cfg);
             assert!(cfg.validate().unwrap_err().to_string().contains(name));
         }
+    }
+
+    #[test]
+    fn agently_cli_preset_validates_without_imap_smtp_or_password_env() {
+        let mut cfg = Config {
+            api_key: "k".into(),
+            agent_mail: AgentMailConfig {
+                enabled: true,
+                preset: "agently_cli".into(),
+                imap_host: String::new(),
+                imap_port: 0,
+                smtp_host: String::new(),
+                smtp_port: 0,
+                username: "direnjie@agent.qq.com".into(),
+                password_env: String::new(),
+                allowed_senders: vec!["2537676793@qq.com".into()],
+                ..AgentMailConfig::default()
+            },
+            ..Config::default()
+        };
+        assert!(cfg.agent_mail.uses_agently_cli());
+        cfg.validate()
+            .expect("agently_cli should not require IMAP/SMTP/password_env");
+
+        cfg.agent_mail.allowed_senders.clear();
+        assert!(cfg
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("allowed_senders"));
     }
 }

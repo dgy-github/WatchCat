@@ -16,13 +16,15 @@
   } = $props();
 
   const PRESET_ENDPOINTS: Record<
-    Exclude<AgentMailSettings["preset"], "custom">,
+    Exclude<AgentMailSettings["preset"], "custom" | "agently_cli">,
     { imap_host: string; imap_port: number; smtp_host: string; smtp_port: number }
   > = {
     qq: { imap_host: "imap.qq.com", imap_port: 993, smtp_host: "smtp.qq.com", smtp_port: 465 },
     "163": { imap_host: "imap.163.com", imap_port: 993, smtp_host: "smtp.163.com", smtp_port: 465 },
     gmail: { imap_host: "imap.gmail.com", imap_port: 993, smtp_host: "smtp.gmail.com", smtp_port: 465 },
   };
+
+  const isAgentlyCli = $derived(agentMail.preset === "agently_cli");
 
   const toCsv = (items: string[]): string => items.join(", ");
   const fromCsv = (raw: string): string[] =>
@@ -72,7 +74,7 @@
 
   const handlePresetChange = (value: AgentMailSettings["preset"]) => {
     agentMail.preset = value;
-    if (value !== "custom") {
+    if (value !== "custom" && value !== "agently_cli") {
       const ep = PRESET_ENDPOINTS[value];
       agentMail.imap_host = ep.imap_host;
       agentMail.imap_port = ep.imap_port;
@@ -117,9 +119,18 @@
         <option value="qq">QQ 邮箱 (imap.qq.com)</option>
         <option value="163">163 邮箱 (imap.163.com)</option>
         <option value="gmail">Gmail (imap.gmail.com)</option>
+        <option value="agently_cli">QQ Agent Mail CLI (agently-cli OAuth)</option>
         <option value="custom">自定义</option>
       </select>
     </div>
+
+    {#if isAgentlyCli}
+      <div class="settings-row">
+        <p class="field-hint">
+          已选择 Agently CLI：通过本机 <code>agently-cli auth login</code> OAuth 鉴权收发，无需配置 IMAP/SMTP 主机或授权码环境变量。
+        </p>
+      </div>
+    {/if}
 
     <div class="settings-row">
       <label for="mail-username">
@@ -137,7 +148,7 @@
           spellcheck="false"
           aria-describedby={mailUserError ? "mail-username-hint mail-username-error" : "mail-username-hint"}
           aria-invalid={mailUserError ? "true" : undefined}
-          placeholder="my-watchcat@qq.com"
+          placeholder={isAgentlyCli ? "direnjie@agent.qq.com" : "my-watchcat@qq.com"}
           bind:value={agentMail.username}
           oninput={() => clearTouched("mail_username")}
           onblur={() => markTouched("mail_username")}
@@ -146,23 +157,25 @@
       </div>
     </div>
 
-    <div class="settings-row">
-      <label for="mail-pass-env">
-        <strong>授权码环境变量名</strong>
-        <small id="mail-pass-env-hint">配置文件不保存明文授权码</small>
-      </label>
-      <input
-        id="mail-pass-env"
-        name="agent_mail_password_env"
-        type="text"
-        autocorrect="off"
-        autocapitalize="none"
-        spellcheck="false"
-        aria-describedby="mail-pass-env-hint"
-        placeholder="WCX_MAIL_PASS"
-        bind:value={agentMail.password_env}
-      />
-    </div>
+    {#if !isAgentlyCli}
+      <div class="settings-row">
+        <label for="mail-pass-env">
+          <strong>授权码环境变量名</strong>
+          <small id="mail-pass-env-hint">配置文件不保存明文授权码</small>
+        </label>
+        <input
+          id="mail-pass-env"
+          name="agent_mail_password_env"
+          type="text"
+          autocorrect="off"
+          autocapitalize="none"
+          spellcheck="false"
+          aria-describedby="mail-pass-env-hint"
+          placeholder="WCX_MAIL_PASS"
+          bind:value={agentMail.password_env}
+        />
+      </div>
+    {/if}
 
     <div class="settings-row">
       <label for="mail-senders">
@@ -191,27 +204,29 @@
       </div>
     </div>
 
-    <div class="settings-row">
-      <label for="mail-imap-host">
-        <strong>IMAP 主机 / 端口</strong>
-        <small>收信 TLS 服务器与端口（默认 993）</small>
-      </label>
-      <div class="pair-inputs">
-        <input id="mail-imap-host" type="text" autocorrect="off" autocapitalize="none" spellcheck="false" bind:value={agentMail.imap_host} aria-label="IMAP 主机" />
-        <input id="mail-imap-port" type="number" min="1" max="65535" inputmode="numeric" bind:value={agentMail.imap_port} aria-label="IMAP 端口" />
+    {#if !isAgentlyCli}
+      <div class="settings-row">
+        <label for="mail-imap-host">
+          <strong>IMAP 主机 / 端口</strong>
+          <small>收信 TLS 服务器与端口（默认 993）</small>
+        </label>
+        <div class="pair-inputs">
+          <input id="mail-imap-host" type="text" autocorrect="off" autocapitalize="none" spellcheck="false" bind:value={agentMail.imap_host} aria-label="IMAP 主机" />
+          <input id="mail-imap-port" type="number" min="1" max="65535" inputmode="numeric" bind:value={agentMail.imap_port} aria-label="IMAP 端口" />
+        </div>
       </div>
-    </div>
 
-    <div class="settings-row">
-      <label for="mail-smtp-host">
-        <strong>SMTP 主机 / 端口</strong>
-        <small>回邮 TLS 服务器与端口（默认 465）</small>
-      </label>
-      <div class="pair-inputs">
-        <input id="mail-smtp-host" type="text" autocorrect="off" autocapitalize="none" spellcheck="false" bind:value={agentMail.smtp_host} aria-label="SMTP 主机" />
-        <input id="mail-smtp-port" type="number" min="1" max="65535" inputmode="numeric" bind:value={agentMail.smtp_port} aria-label="SMTP 端口" />
+      <div class="settings-row">
+        <label for="mail-smtp-host">
+          <strong>SMTP 主机 / 端口</strong>
+          <small>回邮 TLS 服务器与端口（默认 465）</small>
+        </label>
+        <div class="pair-inputs">
+          <input id="mail-smtp-host" type="text" autocorrect="off" autocapitalize="none" spellcheck="false" bind:value={agentMail.smtp_host} aria-label="SMTP 主机" />
+          <input id="mail-smtp-port" type="number" min="1" max="65535" inputmode="numeric" bind:value={agentMail.smtp_port} aria-label="SMTP 端口" />
+        </div>
       </div>
-    </div>
+    {/if}
 
     <div class="settings-row">
       <label for="mail-poll">
@@ -221,13 +236,15 @@
       <input id="mail-poll" type="number" min="5" max="86400" inputmode="numeric" bind:value={agentMail.poll_interval_secs} />
     </div>
 
-    <div class="settings-row settings-switch-row">
-      <label for="mail-spf">
-        <strong>强制校验 SPF / DKIM</strong>
-        <small>拒绝伪造发件人的邮件（建议保持开启）</small>
-      </label>
-      <input id="mail-spf" type="checkbox" bind:checked={agentMail.require_spf_dkim} />
-    </div>
+    {#if !isAgentlyCli}
+      <div class="settings-row settings-switch-row">
+        <label for="mail-spf">
+          <strong>强制校验 SPF / DKIM</strong>
+          <small>拒绝伪造发件人的邮件（建议保持开启）</small>
+        </label>
+        <input id="mail-spf" type="checkbox" bind:checked={agentMail.require_spf_dkim} />
+      </div>
+    {/if}
 
     <div class="settings-row settings-switch-row">
       <label for="mail-third-party">

@@ -7,7 +7,7 @@ const MODEL_REFRESH_STALE_MS = 10 * 60 * 1000;
 
 export type AgentMailSettings = {
   enabled: boolean;
-  preset: "qq" | "163" | "gmail" | "custom";
+  preset: "qq" | "163" | "gmail" | "agently_cli" | "custom";
   imap_host: string;
   imap_port: number;
   smtp_host: string;

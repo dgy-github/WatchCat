@@ -42,7 +42,7 @@ use wcx_thread_store::{default_thread_store_path, JsonThreadStore};
 
 use crate::args::Args;
 use crate::cli_app::attach_mcp;
-use crate::mail_transport::RustlsImapSmtpTransport;
+use crate::mail_transport::LiveMailTransport;
 use crate::runtime_support::runtime_profile_for_args;
 use crate::{PLAN_MODE_NOTE, SYSTEM_PROMPT};
 
@@ -274,7 +274,7 @@ pub(crate) async fn run_daemon(args: &Args, base_cfg: &Config) -> i32 {
     let mail_transport = base_cfg
         .agent_mail
         .enabled
-        .then(|| RustlsImapSmtpTransport::new(base_cfg.agent_mail.clone()));
+        .then(|| LiveMailTransport::from_config(base_cfg.agent_mail.clone()));
     let mail_io = mail_transport
         .as_ref()
         .map(|t| (&base_cfg.agent_mail, t as &dyn MailIngressTransport, t as &dyn MailEgressTransport));

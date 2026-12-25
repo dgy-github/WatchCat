@@ -6,20 +6,24 @@
 //! All blocking TLS socket I/O runs inside a dedicated `std::thread::spawn` so
 //! it is always safe to call from `tokio`'s `current_thread` runtime.
 
+use std::collections::HashSet;
+use std::fs;
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
-use std::sync::Arc;
+use std::process::Command;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine;
 use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 use rustls_pki_types::ServerName;
+use serde_json::Value;
 use wcx_config::AgentMailConfig;
 use wcx_core::{
-    extract_email_address, format_rfc5322_outbound, parse_raw_inbound_mail,
-    validate_outbound_report, InboundMailMessage, MailEgressTransport, MailIngressTransport,
-    OutboundMailReport,
+    extract_email_address, format_rfc5322_outbound, parse_raw_inbound_mail, strip_html_tags,
+    strip_quoted_reply, validate_outbound_report, InboundMailMessage, MailAttachmentRef,
+    MailEgressTransport, MailIngressTransport, OutboundMailReport,
 };
 
 const IO_TIMEOUT: Duration = Duration::from_secs(15);
@@ -366,6 +370,615 @@ impl MailEgressTransport for RustlsImapSmtpTransport {
     }
 }
 
+// ── Tencent Agently CLI OAuth transport (`preset = "agently_cli"`) ────────────
+
+/// Item decoded from `agently-cli message +list --dir inbox`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AgentlyListItem {
+    pub(crate) message_id: String,
+    pub(crate) from_email: String,
+    pub(crate) subject: String,
+    pub(crate) created_at_ms: Option<i64>,
+    pub(crate) dir_name: String,
+    pub(crate) has_attachments: bool,
+}
+
+/// Transport backed by the local `@tencent-qqmail/agently-cli` OAuth session.
+///
+/// Reuses WatchCat's exact `MailIngressTransport` / `MailEgressTransport` traits
+/// so `allowed_senders`, anti-loop, dedup, `[WCX-DRAFT:id]` approval, and
+/// `allow_third_party_send` stay enforced outside the model.
+#[derive(Debug, Clone)]
+pub(crate) struct AgentlyCliTransport {
+    cfg: AgentMailConfig,
+    cli_bin: String,
+    fetched_ids: Arc<Mutex<HashSet<String>>>,
+}
+
+impl AgentlyCliTransport {
+    pub(crate) fn new(cfg: AgentMailConfig) -> Self {
+        let cli_bin = std::env::var("WATCHCAT_AGENTLY_CLI_BIN")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                if cfg!(windows) {
+                    "agently-cli.cmd".to_string()
+                } else {
+                    "agently-cli".to_string()
+                }
+            });
+        Self {
+            cfg,
+            cli_bin,
+            fetched_ids: Arc::new(Mutex::new(HashSet::new())),
+        }
+    }
+}
+
+/// Unified live mail transport selecting `agently-cli` or pure-Rust TLS IMAP/SMTP.
+#[derive(Debug, Clone)]
+pub(crate) enum LiveMailTransport {
+    ImapSmtp(RustlsImapSmtpTransport),
+    AgentlyCli(AgentlyCliTransport),
+}
+
+impl LiveMailTransport {
+    pub(crate) fn from_config(cfg: AgentMailConfig) -> Self {
+        if cfg.uses_agently_cli() {
+            Self::AgentlyCli(AgentlyCliTransport::new(cfg))
+        } else {
+            Self::ImapSmtp(RustlsImapSmtpTransport::new(cfg))
+        }
+    }
+}
+
+impl MailIngressTransport for LiveMailTransport {
+    fn fetch_since_uid(&self, last_uid: u64) -> Result<Vec<InboundMailMessage>, String> {
+        match self {
+            Self::ImapSmtp(inner) => inner.fetch_since_uid(last_uid),
+            Self::AgentlyCli(inner) => inner.fetch_since_uid(last_uid),
+        }
+    }
+}
+
+impl MailEgressTransport for LiveMailTransport {
+    fn send_report(&self, report: &OutboundMailReport) -> Result<String, String> {
+        match self {
+            Self::ImapSmtp(inner) => inner.send_report(report),
+            Self::AgentlyCli(inner) => inner.send_report(report),
+        }
+    }
+}
+
+/// Parse an RFC 3339 / ISO 8601 timestamp (`YYYY-MM-DDTHH:MM:SS[.fff][Z|+HH:MM]`)
+/// into Unix epoch milliseconds without extra date crates.
+pub(crate) fn parse_iso8601_utc_millis(raw: &str) -> Option<i64> {
+    let trimmed = raw.trim();
+    if trimmed.len() < 19 {
+        return None;
+    }
+    let bytes = trimmed.as_bytes();
+    if bytes.get(4) != Some(&b'-')
+        || bytes.get(7) != Some(&b'-')
+        || !matches!(bytes.get(10), Some(b'T' | b't' | b' '))
+        || bytes.get(13) != Some(&b':')
+        || bytes.get(16) != Some(&b':')
+    {
+        return None;
+    }
+    let year: i64 = trimmed.get(0..4)?.parse().ok()?;
+    let month: u32 = trimmed.get(5..7)?.parse().ok()?;
+    let day: u32 = trimmed.get(8..10)?.parse().ok()?;
+    let hour: i64 = trimmed.get(11..13)?.parse().ok()?;
+    let minute: i64 = trimmed.get(14..16)?.parse().ok()?;
+    let second: i64 = trimmed.get(17..19)?.parse().ok()?;
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&minute)
+        || !(0..=60).contains(&second)
+    {
+        return None;
+    }
+
+    let mut rest = &trimmed[19..];
+    let mut millis: i64 = 0;
+    if let Some(after_dot) = rest.strip_prefix('.') {
+        let digits_len = after_dot
+            .bytes()
+            .take_while(|b| b.is_ascii_digit())
+            .count();
+        let frac = &after_dot[..digits_len];
+        let mut scale = 100i64;
+        for b in frac.bytes().take(3) {
+            millis += i64::from(b - b'0') * scale;
+            scale /= 10;
+        }
+        rest = &after_dot[digits_len..];
+    }
+
+    let offset_secs: i64 = if rest.is_empty() || rest.eq_ignore_ascii_case("z") {
+        0
+    } else if (rest.starts_with('+') || rest.starts_with('-')) && rest.len() >= 6 {
+        let sign = if rest.starts_with('+') { 1i64 } else { -1i64 };
+        let oh: i64 = rest.get(1..3)?.parse().ok()?;
+        let om: i64 = if rest.as_bytes().get(3) == Some(&b':') {
+            rest.get(4..6)?.parse().ok()?
+        } else {
+            rest.get(3..5)?.parse().ok()?
+        };
+        sign * (oh * 3600 + om * 60)
+    } else {
+        return None;
+    };
+
+    // Howard Hinnant's civil-from/to-days algorithm (UTC Unix epoch 1970-01-01).
+    let y = year - i64::from(month <= 2);
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let m = i64::from(month);
+    let d = i64::from(day);
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    let total_secs = days * 86_400 + hour * 3600 + minute * 60 + second - offset_secs;
+    Some(total_secs * 1_000 + millis)
+}
+
+fn check_agently_envelope(raw: &str, op: &str) -> Result<Value, String> {
+    let value: Value = serde_json::from_str(raw.trim())
+        .map_err(|err| format!("failed to parse agently-cli {op} JSON: {err}"))?;
+    if value.get("ok").and_then(Value::as_bool) != Some(true) {
+        let msg = value
+            .pointer("/error/message")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown agently-cli error");
+        return Err(format!("agently-cli {op} failed: {msg}"));
+    }
+    Ok(value)
+}
+
+pub(crate) fn parse_agently_list_json(raw: &str) -> Result<Vec<AgentlyListItem>, String> {
+    let envelope = check_agently_envelope(raw, "message +list")?;
+    let items = envelope
+        .pointer("/data/data")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "agently-cli message +list missing data.data array".to_string())?;
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(message_id) = item
+            .get("message_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let from_email = item
+            .pointer("/from/email")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let subject = item
+            .get("subject")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let created_at_ms = item
+            .get("created_at")
+            .and_then(Value::as_str)
+            .and_then(parse_iso8601_utc_millis);
+        let dir_name = item
+            .pointer("/dir/dir_name")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let has_attachments = item
+            .get("has_attachments")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        out.push(AgentlyListItem {
+            message_id: message_id.to_string(),
+            from_email,
+            subject,
+            created_at_ms,
+            dir_name,
+            has_attachments,
+        });
+    }
+    Ok(out)
+}
+
+pub(crate) fn parse_agently_read_json(
+    raw: &str,
+    now_ms: i64,
+) -> Result<InboundMailMessage, String> {
+    let envelope = check_agently_envelope(raw, "message +read")?;
+    let data = envelope
+        .get("data")
+        .ok_or_else(|| "agently-cli message +read missing data object".to_string())?;
+    let message_id = data
+        .get("message_id")
+        .and_then(Value::as_str)
+        .or_else(|| data.get("rfc_message_id").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "agently-cli message +read missing message_id".to_string())?
+        .to_string();
+    let from = data
+        .pointer("/from/email")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let subject = data
+        .get("subject")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let raw_body = data.get("body").and_then(Value::as_str).unwrap_or("");
+    let body_format = data
+        .get("body_format")
+        .and_then(Value::as_str)
+        .unwrap_or("plain");
+    let text_body = if body_format.eq_ignore_ascii_case("html") {
+        strip_quoted_reply(&strip_html_tags(raw_body))
+    } else {
+        strip_quoted_reply(raw_body)
+    };
+    let attachments = data
+        .get("attachments")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .map(|att| {
+                    let filename = att
+                        .get("filename")
+                        .or_else(|| att.get("name"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("attachment.bin")
+                        .to_string();
+                    let content_type = att
+                        .get("content_type")
+                        .and_then(Value::as_str)
+                        .unwrap_or("application/octet-stream")
+                        .to_string();
+                    let size_bytes = att
+                        .get("size_bytes")
+                        .or_else(|| att.get("size"))
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0) as usize;
+                    MailAttachmentRef {
+                        filename,
+                        content_type,
+                        size_bytes,
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let received_at_ms = data
+        .get("created_at")
+        .and_then(Value::as_str)
+        .and_then(parse_iso8601_utc_millis)
+        .unwrap_or(now_ms);
+
+    Ok(InboundMailMessage {
+        // agently-cli uses opaque string `msg_*` IDs; keep uid=0 so
+        // `admit_inbound_mail` deduplicates strictly by `seen_message_ids`.
+        uid: 0,
+        message_id,
+        in_reply_to: None,
+        references: Vec::new(),
+        from,
+        subject,
+        text_body,
+        attachments,
+        auth_results: None,
+        auto_submitted: false,
+        received_at_ms,
+    })
+}
+
+pub(crate) fn build_agently_egress_args(
+    report: &OutboundMailReport,
+    recipient: &str,
+    body_file_rel: &str,
+    attachment_rels: &[String],
+) -> (Vec<String>, bool) {
+    let reply_target = report
+        .draft_id_tag
+        .as_deref()
+        .is_none()
+        .then(|| report.in_reply_to.as_deref())
+        .flatten()
+        .map(str::trim)
+        .filter(|id| id.starts_with("msg_"));
+    let mut args = if let Some(msg_id) = reply_target {
+        vec![
+            "message".to_string(),
+            "+reply".to_string(),
+            "--id".to_string(),
+            msg_id.to_string(),
+            "--body-file".to_string(),
+            body_file_rel.to_string(),
+            "--body-format".to_string(),
+            "plain".to_string(),
+            "--confirmed".to_string(),
+        ]
+    } else {
+        let subject = match report
+            .draft_id_tag
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(tag) => {
+                let marker = format!("[WCX-DRAFT:{tag}]");
+                if report.subject.contains(&marker) {
+                    report.subject.clone()
+                } else {
+                    format!("{marker} {}", report.subject)
+                }
+            }
+            None => report.subject.clone(),
+        };
+        vec![
+            "message".to_string(),
+            "+send".to_string(),
+            "--to".to_string(),
+            recipient.to_string(),
+            "--subject".to_string(),
+            subject,
+            "--body-file".to_string(),
+            body_file_rel.to_string(),
+            "--body-format".to_string(),
+            "markdown".to_string(),
+            "--confirmed".to_string(),
+        ]
+    };
+    for rel in attachment_rels {
+        args.push("--attachment".to_string());
+        args.push(rel.clone());
+    }
+    (args, reply_target.is_some())
+}
+
+fn sanitize_attachment_name(raw: &str, idx: usize) -> String {
+    let base = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect::<String>();
+    let trimmed = base.trim_matches(['.', '_']);
+    if trimmed.is_empty() {
+        format!("attachment_{idx}.bin")
+    } else {
+        format!("{idx}_{trimmed}")
+    }
+}
+
+fn run_agently_cli(
+    cli_bin: &str,
+    cwd: Option<&std::path::Path>,
+    args: &[String],
+) -> Result<String, String> {
+    let mut cmd = Command::new(cli_bin);
+    cmd.args(args);
+    if let Some(dir) = cwd {
+        cmd.current_dir(dir);
+    }
+    let output = cmd
+        .output()
+        .map_err(|err| format!("failed to invoke '{cli_bin}': {err}"))?;
+    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+    if !output.status.success() {
+        if let Ok(val) = serde_json::from_str::<Value>(stdout.trim()) {
+            if let Some(msg) = val.pointer("/error/message").and_then(Value::as_str) {
+                return Err(format!("agently-cli failed: {msg}"));
+            }
+        }
+        let detail = if !stderr.trim().is_empty() {
+            stderr.trim()
+        } else {
+            stdout.trim()
+        };
+        return Err(format!(
+            "agently-cli exited with {}: {detail}",
+            output.status
+        ));
+    }
+    Ok(stdout)
+}
+
+fn agently_fetch_blocking(
+    cfg: &AgentMailConfig,
+    cli_bin: &str,
+    fetched_ids: &Arc<Mutex<HashSet<String>>>,
+) -> Result<Vec<InboundMailMessage>, String> {
+    let list_args = vec![
+        "message".to_string(),
+        "+list".to_string(),
+        "--dir".to_string(),
+        "inbox".to_string(),
+        "--limit".to_string(),
+        MAX_FETCH_PER_CYCLE.to_string(),
+    ];
+    let list_raw = run_agently_cli(cli_bin, None, &list_args)?;
+    let items = parse_agently_list_json(&list_raw)?;
+    let own_addr = extract_email_address(&cfg.username);
+    let allowed: Vec<String> = cfg
+        .allowed_senders
+        .iter()
+        .map(|s| extract_email_address(s))
+        .filter(|s| !s.is_empty())
+        .collect();
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+        .try_into()
+        .unwrap_or(i64::MAX);
+
+    let mut messages = Vec::new();
+    for item in items {
+        if !item.dir_name.is_empty() && !item.dir_name.eq_ignore_ascii_case("inbox") {
+            continue;
+        }
+        if fetched_ids
+            .lock()
+            .map(|set| set.contains(&item.message_id))
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        let sender = extract_email_address(&item.from_email);
+        let is_self = !own_addr.is_empty() && sender == own_addr;
+        let is_unlisted = !allowed.is_empty() && (sender.is_empty() || !allowed.contains(&sender));
+        if is_self || is_unlisted {
+            // Avoid burning `+read` quota or pulling untrusted HTML from non-allowed senders;
+            // still emit a header-only shell so `admit_inbound_mail` records the rejection metric.
+            if let Ok(mut set) = fetched_ids.lock() {
+                set.insert(item.message_id.clone());
+            }
+            messages.push(InboundMailMessage {
+                uid: 0,
+                message_id: item.message_id,
+                in_reply_to: None,
+                references: Vec::new(),
+                from: item.from_email,
+                subject: item.subject,
+                text_body: String::new(),
+                attachments: Vec::new(),
+                auth_results: None,
+                auto_submitted: is_self,
+                received_at_ms: item.created_at_ms.unwrap_or(now_ms),
+            });
+            continue;
+        }
+        let read_args = vec![
+            "message".to_string(),
+            "+read".to_string(),
+            "--id".to_string(),
+            item.message_id.clone(),
+        ];
+        let read_raw = run_agently_cli(cli_bin, None, &read_args)?;
+        let parsed = parse_agently_read_json(&read_raw, now_ms)?;
+        if let Ok(mut set) = fetched_ids.lock() {
+            set.insert(item.message_id);
+        }
+        messages.push(parsed);
+    }
+    messages.sort_by_key(|m| m.received_at_ms);
+    Ok(messages)
+}
+
+fn agently_send_blocking(
+    cfg: &AgentMailConfig,
+    cli_bin: &str,
+    report: &OutboundMailReport,
+) -> Result<String, String> {
+    let recipient = validate_outbound_report(cfg, report)?;
+    let now_nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "wcx_agently_send_{}_{}",
+        std::process::id(),
+        now_nanos
+    ));
+    fs::create_dir_all(&tmp_dir)
+        .map_err(|err| format!("failed to create temp dir for agently-cli send: {err}"))?;
+
+    let result = (|| -> Result<String, String> {
+        let mut attachment_rels = Vec::new();
+        let max_bytes = u64::from(cfg.max_attachment_mb.max(1)) * 1024 * 1024;
+        for (idx, src) in report.attachments.iter().enumerate() {
+            if !src.is_file() {
+                continue;
+            }
+            let meta = fs::metadata(src)
+                .map_err(|err| format!("failed to stat attachment '{}': {err}", src.display()))?;
+            if meta.len() > max_bytes {
+                return Err(format!(
+                    "attachment '{}' exceeds max_attachment_mb ({} MB)",
+                    src.display(),
+                    cfg.max_attachment_mb
+                ));
+            }
+            let raw_name = src
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("attachment.bin");
+            let safe_name = sanitize_attachment_name(raw_name, idx + 1);
+            fs::copy(src, tmp_dir.join(&safe_name))
+                .map_err(|err| format!("failed to stage attachment '{safe_name}': {err}"))?;
+            attachment_rels.push(format!("./{safe_name}"));
+        }
+
+        let is_reply_probe = report.draft_id_tag.is_none()
+            && report
+                .in_reply_to
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|id| id.starts_with("msg_"));
+        let body_filename = if is_reply_probe {
+            "body.txt"
+        } else {
+            "body.md"
+        };
+        let body_rel = format!("./{body_filename}");
+        fs::write(tmp_dir.join(body_filename), report.body_markdown.as_bytes())
+            .map_err(|err| format!("failed to write temp mail body: {err}"))?;
+
+        let (args, _) = build_agently_egress_args(report, &recipient, &body_rel, &attachment_rels);
+        let raw = run_agently_cli(cli_bin, Some(&tmp_dir), &args)?;
+        let envelope = check_agently_envelope(&raw, "egress")?;
+        Ok(envelope
+            .pointer("/data/message_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("agently-queued-{now_nanos}")))
+    })();
+
+    let _ = fs::remove_dir_all(&tmp_dir);
+    result
+}
+
+impl MailIngressTransport for AgentlyCliTransport {
+    fn fetch_since_uid(&self, _last_uid: u64) -> Result<Vec<InboundMailMessage>, String> {
+        let cfg = self.cfg.clone();
+        let cli_bin = self.cli_bin.clone();
+        let fetched = self.fetched_ids.clone();
+        std::thread::spawn(move || agently_fetch_blocking(&cfg, &cli_bin, &fetched))
+            .join()
+            .map_err(|_| "agently-cli ingress worker thread panicked".to_string())?
+    }
+}
+
+impl MailEgressTransport for AgentlyCliTransport {
+    fn send_report(&self, report: &OutboundMailReport) -> Result<String, String> {
+        let cfg = self.cfg.clone();
+        let cli_bin = self.cli_bin.clone();
+        let report = report.clone();
+        std::thread::spawn(move || agently_send_blocking(&cfg, &cli_bin, &report))
+            .join()
+            .map_err(|_| "agently-cli egress worker thread panicked".to_string())?
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -389,5 +1002,120 @@ mod tests {
         let input = "Subject: Test\n\n.leading\nnormal\n..two";
         let out = smtp_dot_stuff(input);
         assert!(out.contains("\r\n\r\n..leading\r\nnormal\r\n...two\r\n"));
+    }
+
+    #[test]
+    fn iso8601_utc_parser_handles_standard_and_fractional_timestamps() {
+        let ts = parse_iso8601_utc_millis("2026-12-25T03:30:37Z").unwrap();
+        let ts_frac = parse_iso8601_utc_millis("2026-12-25T03:30:37.250Z").unwrap();
+        assert_eq!(ts_frac - ts, 250);
+        let ts_offset = parse_iso8601_utc_millis("2026-12-25T11:30:37+08:00").unwrap();
+        assert_eq!(ts_offset, ts);
+        assert_eq!(parse_iso8601_utc_millis("not-a-timestamp"), None);
+    }
+
+    #[test]
+    fn agently_list_and_read_json_parse_live_qq_reply_shape() {
+        let list_json = r#"{
+            "ok": true,
+            "data": {
+                "data": [{
+                    "created_at": "2026-12-25T03:30:37Z",
+                    "dir": {"dir_id": 1, "dir_name": "inbox"},
+                    "from": {"email": "2537676793@qq.com", "name": "Owner"},
+                    "has_attachments": false,
+                    "is_read": false,
+                    "message_id": "msg_live_1",
+                    "subject": "测试邮件"
+                }]
+            }
+        }"#;
+        let items = parse_agently_list_json(list_json).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].message_id, "msg_live_1");
+        assert_eq!(items[0].from_email, "2537676793@qq.com");
+        assert_eq!(items[0].dir_name, "inbox");
+
+        let read_json = r#"{
+            "ok": true,
+            "data": {
+                "message_id": "msg_live_1",
+                "from": {"email": "2537676793@qq.com", "name": "Owner"},
+                "subject": "测试邮件",
+                "body_format": "HTML",
+                "body": "收到<br  /><br  /><p>---原始邮件---</p><p>发件人：direnjie</p>",
+                "created_at": "2026-12-25T03:30:37Z",
+                "attachments": []
+            }
+        }"#;
+        let msg = parse_agently_read_json(read_json, 0).unwrap();
+        assert_eq!(msg.uid, 0);
+        assert_eq!(msg.message_id, "msg_live_1");
+        assert_eq!(msg.from, "2537676793@qq.com");
+        assert_eq!(msg.text_body, "收到");
+    }
+
+    #[test]
+    fn agently_egress_args_use_reply_for_msg_id_and_send_for_draft_or_new_mail() {
+        let reply_report = OutboundMailReport {
+            to: "2537676793@qq.com".into(),
+            subject: "Re: 测试".into(),
+            body_markdown: "收到，开始处理。".into(),
+            in_reply_to: Some("msg_abc123".into()),
+            references: Vec::new(),
+            draft_id_tag: None,
+            attachments: Vec::new(),
+        };
+        let (args, is_reply) =
+            build_agently_egress_args(&reply_report, "2537676793@qq.com", "./body.txt", &[]);
+        assert!(is_reply);
+        assert_eq!(
+            args.iter().take(4).map(String::as_str).collect::<Vec<_>>(),
+            vec!["message", "+reply", "--id", "msg_abc123"]
+        );
+        assert!(args.contains(&"--confirmed".to_string()));
+
+        let draft_report = OutboundMailReport {
+            to: "2537676793@qq.com".into(),
+            subject: "巡检草稿".into(),
+            body_markdown: "请确认".into(),
+            in_reply_to: Some("msg_abc123".into()),
+            references: Vec::new(),
+            draft_id_tag: Some("drf_42".into()),
+            attachments: Vec::new(),
+        };
+        let (args, is_reply) = build_agently_egress_args(
+            &draft_report,
+            "2537676793@qq.com",
+            "./body.md",
+            &["./1_report.pdf".into()],
+        );
+        assert!(!is_reply);
+        assert_eq!(
+            args.iter().take(2).map(String::as_str).collect::<Vec<_>>(),
+            vec!["message", "+send"]
+        );
+        assert!(args.contains(&"[WCX-DRAFT:drf_42] 巡检草稿".to_string()));
+        assert!(args.contains(&"./1_report.pdf".to_string()));
+    }
+
+    #[test]
+    fn live_mail_transport_selects_agently_cli_for_preset() {
+        let cli_cfg = AgentMailConfig {
+            preset: "agently_cli".into(),
+            ..AgentMailConfig::default()
+        };
+        assert!(matches!(
+            LiveMailTransport::from_config(cli_cfg),
+            LiveMailTransport::AgentlyCli(_)
+        ));
+        let qq_cfg = AgentMailConfig {
+            preset: "qq".into(),
+            ..AgentMailConfig::default()
+        };
+        assert!(matches!(
+            LiveMailTransport::from_config(qq_cfg),
+            LiveMailTransport::ImapSmtp(_)
+        ));
     }
 }

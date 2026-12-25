@@ -682,18 +682,46 @@ fn extract_header_param(header_value: &str, param: &str) -> Option<String> {
     None
 }
 
-fn strip_html_tags(html: &str) -> String {
+pub fn strip_html_tags(html: &str) -> String {
     let mut out = String::with_capacity(html.len());
+    let mut tag_buf = String::new();
     let mut in_tag = false;
     for ch in html.chars() {
         match ch {
-            '<' => in_tag = true,
+            '<' => {
+                in_tag = true;
+                tag_buf.clear();
+            }
             '>' => {
                 in_tag = false;
-                out.push(' ');
+                let tag_name = tag_buf
+                    .trim_start()
+                    .split(|c: char| c.is_whitespace() || c == '/')
+                    .find(|part| !part.is_empty())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                let is_break = matches!(
+                    tag_name.as_str(),
+                    "br" | "p"
+                        | "div"
+                        | "li"
+                        | "tr"
+                        | "section"
+                        | "article"
+                        | "header"
+                        | "footer"
+                        | "blockquote"
+                        | "h1"
+                        | "h2"
+                        | "h3"
+                        | "h4"
+                        | "h5"
+                        | "h6"
+                );
+                out.push(if is_break { '\n' } else { ' ' });
             }
-            _ if !in_tag => out.push(ch),
-            _ => {}
+            _ if in_tag => tag_buf.push(ch),
+            _ => out.push(ch),
         }
     }
     out.replace("&nbsp;", " ")
@@ -742,7 +770,10 @@ pub fn admit_inbound_mail(
     }
 
     // 3. SPF/DKIM verification to defend against spoofed From headers.
-    if cfg.require_spf_dkim {
+    // The `agently_cli` preset reads from Tencent's authenticated JSON API,
+    // which validates inbound mail upstream and does not expose raw
+    // `Authentication-Results` headers.
+    if cfg.require_spf_dkim && !cfg.uses_agently_cli() {
         let auth_ok = msg
             .auth_results
             .as_deref()

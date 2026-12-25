@@ -308,3 +308,81 @@ fn digest_mail_report_deduplicates_within_same_schedule_window() {
     state.last_digest_digest = Some(digest_key);
     assert!(build_digest_mail_report(&cfg, &state, wed_0915 + 60_000, &pending, &[]).is_none());
 }
+
+#[test]
+fn strip_html_tags_preserves_breaks_for_qq_reply_stripping() {
+    let html = "收到<br  /><br  /><p>---原始邮件---</p><br  /><p>发件人：direnjie</p>";
+    let plain = strip_html_tags(html);
+    assert_eq!(strip_quoted_reply(&plain), "收到");
+}
+
+#[test]
+fn admit_inbound_mail_supports_agently_cli_without_raw_spf_header_while_enforcing_whitelist() {
+    let cfg = AgentMailConfig {
+        enabled: true,
+        preset: "agently_cli".into(),
+        username: "direnjie@agent.qq.com".into(),
+        allowed_senders: vec!["2537676793@qq.com".into()],
+        require_spf_dkim: true,
+        ..AgentMailConfig::default()
+    };
+    let state = AgentMailState::default();
+
+    let allowed = InboundMailMessage {
+        uid: 0,
+        message_id: "msg_ok_1".into(),
+        in_reply_to: None,
+        references: Vec::new(),
+        from: "2537676793@qq.com".into(),
+        subject: "总结今日待办".into(),
+        text_body: "帮我整理今天待办".into(),
+        attachments: Vec::new(),
+        auth_results: None,
+        auto_submitted: false,
+        received_at_ms: 1_798_169_437_000,
+    };
+    assert!(matches!(
+        admit_inbound_mail(&cfg, &state, &allowed),
+        MailAdmissionOutcome::Admitted { .. }
+    ));
+
+    let stranger = InboundMailMessage {
+        message_id: "msg_bad_1".into(),
+        from: "stranger@example.com".into(),
+        ..allowed.clone()
+    };
+    assert!(matches!(
+        admit_inbound_mail(&cfg, &state, &stranger),
+        MailAdmissionOutcome::Rejected {
+            reason: MailRejectReason::SenderNotAllowed,
+            ..
+        }
+    ));
+
+    let self_loop = InboundMailMessage {
+        message_id: "msg_self_1".into(),
+        from: "direnjie@agent.qq.com".into(),
+        ..allowed.clone()
+    };
+    assert!(matches!(
+        admit_inbound_mail(&cfg, &state, &self_loop),
+        MailAdmissionOutcome::Rejected {
+            reason: MailRejectReason::SelfOrAutoLoop,
+            ..
+        }
+    ));
+
+    let qq_imap = qq_cfg();
+    let no_spf = InboundMailMessage {
+        from: "owner@qq.com".into(),
+        auth_results: None,
+        ..allowed
+    };
+    assert!(matches!(
+        admit_inbound_mail(&qq_imap, &state, &no_spf),
+        MailAdmissionOutcome::Rejected {
+            reason: MailRejectReason::AuthFailed,
+            ..
+        }
+    ));
+}
