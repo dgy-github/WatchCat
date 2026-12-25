@@ -41,6 +41,9 @@ pub trait ComputerToolService {
     fn list_windows(&self) -> Result<Vec<DesktopWindowSummary>, String> {
         Ok(Vec::new())
     }
+    fn quick_foreground_check(&self) -> Option<(u64, String, String)> {
+        None
+    }
 }
 
 #[async_trait(?Send)]
@@ -72,6 +75,10 @@ impl<C: ComputerController, M: PhysicalInputMonitor> ComputerToolService
 
     fn list_windows(&self) -> Result<Vec<DesktopWindowSummary>, String> {
         self.list_windows_guarded()
+    }
+
+    fn quick_foreground_check(&self) -> Option<(u64, String, String)> {
+        self.quick_foreground_check_guarded()
     }
 }
 
@@ -326,8 +333,21 @@ impl Tool for ComputerObserveTool {
         match svc.observe(target_hwnd).await {
             Ok(obs) => {
                 let mut payload = format_desktop_observation(&obs);
-                if include_windows {
-                    if let Some(obj) = payload.as_object_mut() {
+                if let Some(obj) = payload.as_object_mut() {
+                    if let Some((actual_hwnd, actual_proc, _actual_title)) =
+                        svc.quick_foreground_check()
+                    {
+                        let is_fg = actual_hwnd == obs.foreground_hwnd;
+                        obj.insert("is_foreground".to_string(), json!(is_fg));
+                        if !is_fg {
+                            obj.insert("actual_foreground_hwnd".to_string(), json!(actual_hwnd));
+                            obj.insert(
+                                "actual_foreground_process".to_string(),
+                                json!(actual_proc),
+                            );
+                        }
+                    }
+                    if include_windows {
                         let capped: Vec<&DesktopWindowSummary> =
                             open_windows.iter().take(MAX_OPEN_WINDOWS_RETURNED).collect();
                         obj.insert("open_windows".to_string(), json!(capped));
@@ -995,5 +1015,62 @@ mod tests {
             .await;
         assert!(out.contains("\"status\":\"ok\""), "{out}");
         assert_eq!(exec_calls.get(), 1);
+    }
+
+    #[tokio::test]
+    async fn computer_observe_reports_is_foreground_false_for_background_window() {
+        struct BgCheckDesktop {
+            obs: DesktopObservation,
+        }
+        #[async_trait(?Send)]
+        impl ComputerController for BgCheckDesktop {
+            fn quick_foreground_check(&self) -> Option<(u64, String, String)> {
+                Some((999, "chrome.exe".into(), "Gmail".into()))
+            }
+            async fn observe(&self, _target_hwnd: Option<u64>) -> Result<DesktopObservation, String> {
+                Ok(self.obs.clone())
+            }
+            async fn execute(&self, _action: DesktopAction) -> Result<DesktopObservation, String> {
+                Ok(self.obs.clone())
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().to_path_buf();
+        let obs = DesktopObservation {
+            observation_id: "dobs-bg".into(),
+            foreground_hwnd: 198072,
+            process_name: "ms-teams.exe".into(),
+            window_title: "Teams".into(),
+            uia_tree_digest: "abc".into(),
+            screen_hash: "def".into(),
+            elements: Vec::new(),
+            screenshot_path: PathBuf::from("dobs-bg.png"),
+            timestamp_ms: 1_000,
+        };
+        let cfg = ComputerConfig {
+            enabled: true,
+            require_approval: false,
+            ..ComputerConfig::default()
+        };
+        let svc = Rc::new(GuardedComputerController::new(
+            BgCheckDesktop { obs },
+            QuietMonitor,
+            ComputerPolicy::from_config(&cfg, &ws),
+        ));
+        let ctx = ToolContext::new(ws.clone(), SandboxPolicy::new(WORKSPACE_WRITE, &ws))
+            .with_computer_service(svc);
+        let mut reg = ToolRegistry::empty(ctx);
+        for tool in computer_tools() {
+            reg.register(tool);
+        }
+
+        let out = reg
+            .execute("computer_observe", &json!({ "target_hwnd": 198072 }))
+            .await;
+        let parsed: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(parsed["is_foreground"], false);
+        assert_eq!(parsed["actual_foreground_hwnd"], 999);
+        assert_eq!(parsed["actual_foreground_process"], "chrome.exe");
     }
 }

@@ -778,6 +778,10 @@ impl<C: ComputerController, M: PhysicalInputMonitor> GuardedComputerController<C
         self.inner.list_windows()
     }
 
+    pub fn quick_foreground_check_guarded(&self) -> Option<(u64, String, String)> {
+        self.inner.quick_foreground_check()
+    }
+
     fn check_human_preemption(&self) -> Result<InputActivitySnapshot, ComputerGuardError> {
         let snap = self.monitor.snapshot();
         // WatchCat's own synthetic mouse_event / SendKeys updates GetLastInputInfo().dwTime.
@@ -1180,6 +1184,9 @@ public static class WcxNative {
   [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
   [DllImport("user32.dll")] public static extern bool SetCursorPos(int X, int Y);
   [DllImport("user32.dll")] public static extern void mouse_event(uint dwFlags, int dx, int dy, int dwData, UIntPtr dwExtraInfo);
+  [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr hwnd, IntPtr hdcBlt, uint nFlags);
+  [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out WcxRect lpRect);
+  [StructLayout(LayoutKind.Sequential)] public struct WcxRect { public int Left, Top, Right, Bottom; }
 }
 "@
 $skipTypes = @("ControlType.Pane","ControlType.Group","ControlType.Custom","ControlType.Document","ControlType.Image","ControlType.Separator","ControlType.ScrollBar","ControlType.Header","ControlType.HeaderItem","ControlType.Window")
@@ -1259,24 +1266,49 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
           })
           $idx++
         }
-        $wrect = $el.Current.BoundingRectangle
-        if (-not $wrect.IsEmpty -and $wrect.Width -gt 0 -and $wrect.Height -gt 0) {
-          $bmp = New-Object System.Drawing.Bitmap([int]$wrect.Width, [int]$wrect.Height)
+        $winRect = New-Object WcxNative+WcxRect
+        $hasRect = [WcxNative]::GetWindowRect($hwndPtr, [ref]$winRect)
+        $capW = if ($hasRect) { $winRect.Right - $winRect.Left } else { 0 }
+        $capH = if ($hasRect) { $winRect.Bottom - $winRect.Top } else { 0 }
+        $capX = if ($hasRect) { $winRect.Left } else { 0 }
+        $capY = if ($hasRect) { $winRect.Top } else { 0 }
+        if ($capW -le 0 -or $capH -le 0) {
+          $wrect = $el.Current.BoundingRectangle
+          if (-not $wrect.IsEmpty -and $wrect.Width -gt 0 -and $wrect.Height -gt 0) {
+            $capX = [int]$wrect.Left
+            $capY = [int]$wrect.Top
+            $capW = [int]$wrect.Width
+            $capH = [int]$wrect.Height
+          }
+        }
+        if ($capW -gt 0 -and $capH -gt 0) {
+          $bmp = New-Object System.Drawing.Bitmap($capW, $capH)
           $g = [System.Drawing.Graphics]::FromImage($bmp)
-          $g.CopyFromScreen([int]$wrect.Left, [int]$wrect.Top, 0, 0, $bmp.Size)
+          $hdc = $g.GetHdc()
+          $pwOk = [WcxNative]::PrintWindow($hwndPtr, $hdc, 2)
+          $g.ReleaseHdc($hdc)
+          if (-not $pwOk -and ([WcxNative]::GetForegroundWindow() -eq $hwndPtr)) {
+            $g.CopyFromScreen($capX, $capY, 0, 0, $bmp.Size)
+            $pwOk = $true
+          }
           $g.Dispose()
-          if ($bmp.Width -gt 1920) {
-            $newW = 1920
-            $newH = [int][Math]::Round($bmp.Height * (1920.0 / $bmp.Width))
-            $scaled = New-Object System.Drawing.Bitmap($newW, $newH)
-            $sg = [System.Drawing.Graphics]::FromImage($scaled)
-            $sg.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::Bilinear
-            $sg.DrawImage($bmp, 0, 0, $newW, $newH)
-            $sg.Dispose()
-            $scaled.Save($shot, [System.Drawing.Imaging.ImageFormat]::Png)
-            $scaled.Dispose()
+          if ($pwOk) {
+            if ($bmp.Width -gt 1920) {
+              $newW = 1920
+              $newH = [int][Math]::Round($bmp.Height * (1920.0 / $bmp.Width))
+              $scaled = New-Object System.Drawing.Bitmap($newW, $newH)
+              $sg = [System.Drawing.Graphics]::FromImage($scaled)
+              $sg.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::Bilinear
+              $sg.DrawImage($bmp, 0, 0, $newW, $newH)
+              $sg.Dispose()
+              $scaled.Save($shot, [System.Drawing.Imaging.ImageFormat]::Png)
+              $scaled.Dispose()
+            } else {
+              $bmp.Save($shot, [System.Drawing.Imaging.ImageFormat]::Png)
+            }
           } else {
-            $bmp.Save($shot, [System.Drawing.Imaging.ImageFormat]::Png)
+            # Do not leak unrelated foreground window pixels when occluded and PrintWindow fails.
+            [System.IO.File]::WriteAllBytes($shot, [byte[]]@())
           }
           $bmp.Dispose()
         } else {
