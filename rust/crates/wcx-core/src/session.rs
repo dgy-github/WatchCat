@@ -22,6 +22,18 @@ mod semantic_compaction;
 pub use semantic_compaction::CompactionPlan;
 
 pub const COMPACTED_HISTORY_PREFIX: &str = "[压缩后保留的会话里程碑";
+pub const ARCHIVED_TOOL_OUTPUT_PREFIX: &str = "[archived tool output:";
+const ARCHIVE_EPOCH_STRIDE: usize = 8;
+
+/// Statistics emitted when a cold generation of oversized tool results is
+/// archived into compact path/hash-anchored references.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GenerationalArchiveStats {
+    pub archived_messages: usize,
+    pub chars_before: usize,
+    pub chars_after: usize,
+    pub watermark_index: usize,
+}
 
 #[derive(Debug, Clone)]
 pub struct ContextMessages {
@@ -902,6 +914,51 @@ impl Session {
         policy.enabled && total_chars(&self.system, &[], &self.messages) > policy.max_chars
     }
 
+    /// Archive oversized historical `tool` results behind a coarse epoch
+    /// watermark (`ARCHIVE_EPOCH_STRIDE = 8`) while leaving the recent window
+    /// verbatim. Snapping the watermark to a stride boundary prevents per-turn
+    /// prefix churn so provider KV caches stay warm between generations.
+    pub fn archive_stale_tool_outputs(
+        &mut self,
+        policy: &ContextEditPolicy,
+    ) -> Option<GenerationalArchiveStats> {
+        if !policy.enabled {
+            return None;
+        }
+        let keep_recent = policy.keep_recent_messages.max(6);
+        let recent_cutoff = self.messages.len().saturating_sub(keep_recent);
+        let watermark = (recent_cutoff / ARCHIVE_EPOCH_STRIDE) * ARCHIVE_EPOCH_STRIDE;
+        if watermark == 0 {
+            return None;
+        }
+
+        let mut archived_messages = 0usize;
+        let mut chars_before = 0usize;
+        let mut chars_after = 0usize;
+        for msg in &mut self.messages[..watermark] {
+            if role(msg) != Some("tool") {
+                continue;
+            }
+            if let Some((before, after)) =
+                archive_tool_result_message(msg, policy.max_tool_result_chars)
+            {
+                archived_messages += 1;
+                chars_before += before;
+                chars_after += after;
+            }
+        }
+        if archived_messages == 0 {
+            return None;
+        }
+        self.rewrite_log();
+        Some(GenerationalArchiveStats {
+            archived_messages,
+            chars_before,
+            chars_after,
+            watermark_index: watermark,
+        })
+    }
+
     fn edited_body(
         &self,
         system_notes: &[String],
@@ -1542,6 +1599,80 @@ fn compress_tool_result(msg: &mut Value, max_chars: usize) -> bool {
         )),
     );
     true
+}
+
+fn extract_path_anchors(content: &str) -> Vec<String> {
+    const EXTS: &[&str] = &[
+        ".rs", ".ts", ".tsx", ".svelte", ".js", ".mjs", ".py", ".toml", ".json", ".md", ".css",
+        ".yml", ".yaml",
+    ];
+    let mut out = Vec::new();
+    for raw in content.split(|c: char| {
+        c.is_whitespace() || matches!(c, '"' | '\'' | '(' | ')' | '[' | ']' | '<' | '>' | ',' | ';')
+    }) {
+        let token = raw.trim_matches(|c: char| matches!(c, ':' | '.' | '`'));
+        if token.len() < 4 || token.len() > 120 {
+            continue;
+        }
+        let base = token.split(':').next().unwrap_or(token).to_ascii_lowercase();
+        if EXTS.iter().any(|ext| base.ends_with(ext)) && !out.iter().any(|x| x == token) {
+            out.push(token.to_string());
+            if out.len() >= 6 {
+                break;
+            }
+        }
+    }
+    out
+}
+
+fn archive_tool_result_message(msg: &mut Value, max_chars: usize) -> Option<(usize, usize)> {
+    let obj = msg.as_object_mut()?;
+    let content = obj.get("content").and_then(|v| v.as_str())?;
+    if content.starts_with(ARCHIVED_TOOL_OUTPUT_PREFIX) {
+        return None;
+    }
+    let original_chars = content.chars().count();
+    if original_chars <= max_chars {
+        return None;
+    }
+    let name = obj.get("name").and_then(|v| v.as_str()).unwrap_or("tool");
+    let original_lines = content.lines().count();
+    let hash = crate::context_trace::content_hash(content);
+    let sha8 = &hash[..hash.len().min(8)];
+    let paths = extract_path_anchors(content);
+    let paths_part = if paths.is_empty() {
+        String::new()
+    } else {
+        format!(", paths={}", paths.join(","))
+    };
+
+    let head_budget = (max_chars / 4).clamp(120, 480);
+    let tail_budget = head_budget / 2;
+    let head: String = content.chars().take(head_budget).collect();
+    let archived = if original_chars > head_budget + tail_budget + 80 {
+        let omitted = original_chars - head_budget - tail_budget;
+        let tail_start: String = content
+            .chars()
+            .rev()
+            .take(tail_budget)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        format!(
+            "{ARCHIVED_TOOL_OUTPUT_PREFIX} tool={name}, original_chars={original_chars}, lines={original_lines}, sha256={sha8}{paths_part}]\n{head}\n... (omitted {omitted} chars) ...\n{tail_start}"
+        )
+    } else {
+        format!(
+            "{ARCHIVED_TOOL_OUTPUT_PREFIX} tool={name}, original_chars={original_chars}, lines={original_lines}, sha256={sha8}{paths_part}]\n{head}"
+        )
+    };
+    let archived_chars = archived.chars().count();
+    if archived_chars >= original_chars {
+        return None;
+    }
+    obj.insert("content".into(), Value::String(archived));
+    Some((original_chars, archived_chars))
 }
 
 #[cfg(test)]
@@ -2266,6 +2397,85 @@ mod tests {
             Some(expected_parent.as_str())
         );
 
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn generational_archive_preserves_recent_window_extracts_paths_and_is_idempotent() {
+        let mut s = Session::new("sys");
+        let old_big = format!(
+            "Inspected src/parser.rs:42 and Cargo.toml\n{}\nEND_MARKER",
+            "line_data_payload_".repeat(120)
+        );
+        let recent_big = format!("RECENT_KEEP\n{}", "recent_payload_".repeat(120));
+
+        // Message 0..8 fall behind the 8-message epoch watermark when len >= 14.
+        s.add_user_text("old task");
+        s.add_tool_result("call-old", "read_file", &old_big);
+        for i in 0..10 {
+            s.add_user_text(&format!("step {i}"));
+        }
+        s.add_tool_result("call-recent", "grep", &recent_big);
+        s.add_user_text("latest follow-up");
+
+        let policy = ContextEditPolicy {
+            enabled: true,
+            max_chars: 120_000,
+            keep_recent_messages: 6,
+            max_tool_result_chars: 400,
+        };
+        let stats = s
+            .archive_stale_tool_outputs(&policy)
+            .expect("cold oversized tool result should be archived");
+        assert_eq!(stats.archived_messages, 1);
+        assert_eq!(stats.watermark_index, 8);
+        assert!(stats.chars_after < stats.chars_before);
+
+        let old_after = s.messages[1]["content"].as_str().unwrap();
+        assert!(old_after.starts_with(ARCHIVED_TOOL_OUTPUT_PREFIX), "{old_after}");
+        assert!(old_after.contains("src/parser.rs:42"), "{old_after}");
+        assert!(old_after.contains("Cargo.toml"), "{old_after}");
+        assert!(old_after.contains("sha256="), "{old_after}");
+        assert!(old_after.contains("END_MARKER"), "{old_after}");
+
+        // Recent oversized tool result stays completely untouched.
+        assert_eq!(s.messages[12]["content"].as_str().unwrap(), recent_big);
+
+        // Immediately re-running is a no-op.
+        assert!(s.archive_stale_tool_outputs(&policy).is_none());
+
+        // Adding 2 more messages stays within the same 8-message epoch -> still a no-op.
+        s.add_user_text("extra 1");
+        s.add_user_text("extra 2");
+        assert!(s.archive_stale_tool_outputs(&policy).is_none());
+    }
+
+    #[test]
+    fn generational_archive_persists_to_jsonl_and_round_trips_on_load() {
+        let dir = crate::test_support::unique_temp_dir("session_gen_archive_persist");
+        std::fs::create_dir_all(&dir).unwrap();
+        let log_path = dir.join("session.jsonl");
+        let mut s = Session::with_log("sys", Some(log_path.clone()));
+        let old_big = format!("See src/lib.rs:10\n{}", "abcdef0123456789".repeat(120));
+        s.add_user_text("start");
+        s.add_tool_result("call-1", "read_file", &old_big);
+        for i in 0..14 {
+            s.add_user_text(&format!("msg {i}"));
+        }
+
+        let policy = ContextEditPolicy {
+            enabled: true,
+            max_chars: 120_000,
+            keep_recent_messages: 6,
+            max_tool_result_chars: 400,
+        };
+        assert!(s.archive_stale_tool_outputs(&policy).is_some());
+
+        let reloaded = Session::resume("sys", Some(log_path));
+        let restored = reloaded.messages[1]["content"].as_str().unwrap();
+        assert!(restored.starts_with(ARCHIVED_TOOL_OUTPUT_PREFIX), "{restored}");
+        assert!(restored.contains("src/lib.rs:10"), "{restored}");
+        assert_eq!(reloaded.messages[1]["tool_call_id"].as_str(), Some("call-1"));
         let _ = std::fs::remove_dir_all(dir);
     }
 }

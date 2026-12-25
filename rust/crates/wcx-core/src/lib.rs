@@ -194,7 +194,8 @@ pub use runtime_profile::{
 };
 pub use rust_analyzer::RustAnalyzerProvider;
 pub use session::{
-    estimate_tokens, CompactionTrace, ContextEditPolicy, ContextEditStats, MessageTrace, Session,
+    estimate_tokens, CompactionTrace, ContextEditPolicy, ContextEditStats,
+    GenerationalArchiveStats, MessageTrace, Session, ARCHIVED_TOOL_OUTPUT_PREFIX,
     COMPACTED_HISTORY_PREFIX,
 };
 pub use session_index::{new_session_id, SessionIndex, SessionSummary};

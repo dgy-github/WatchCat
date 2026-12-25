@@ -98,6 +98,15 @@ pub(super) async fn run(
             );
         }
 
+        if agent.context_edit.enabled
+            && agent
+                .session
+                .archive_stale_tool_outputs(&agent.context_edit)
+                .is_some()
+        {
+            agent.context_usage.set(None);
+        }
+
         if agent
             .tools
             .service::<crate::plugins::CompactionServiceDescriptor>("compaction")
