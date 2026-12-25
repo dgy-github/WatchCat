@@ -21,6 +21,7 @@ pub mod context_retrieval;
 pub mod context_store;
 pub mod context_trace;
 pub mod custom_commands;
+pub mod deliverable_validator;
 pub mod editor_tool;
 pub mod event_connectors;
 pub mod genome;
@@ -101,6 +102,9 @@ pub use context_trace::{
 pub use custom_commands::{
     custom_command_prompt, expand_custom_command_template, list_custom_commands,
     parse_custom_command_query, resolve_custom_command, CustomCommandQuery, CustomCommandSummary,
+};
+pub use deliverable_validator::{
+    DeliverableCheck, DeliverableValidator, DeliverableValidatorRegistry, PdfDeliverableValidator,
 };
 pub use agent_mail::{
     admit_inbound_mail, build_digest_mail_report, classify_mail_command, decode_quoted_printable,

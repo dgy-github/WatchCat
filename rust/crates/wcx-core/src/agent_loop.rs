@@ -11,6 +11,7 @@ use serde_json::{json, Value};
 use std::rc::Rc;
 
 use crate::agent_state::{AgentState, StateRecorder};
+use crate::deliverable_validator::{DeliverableValidator, DeliverableValidatorRegistry};
 use crate::hooks::{run_matching_hooks, HookEvent};
 pub use crate::model_provider::Provider;
 use crate::model_provider::StreamDelta;
@@ -27,7 +28,6 @@ const DEFAULT_MAX_PARALLEL_TOOL_CALLS: usize = 8;
 const RETRIEVAL_BUDGET_TOKENS: usize = 1_500;
 
 mod compaction;
-mod deliverable;
 mod dsml;
 mod tool_dispatch;
 mod trace;
@@ -121,6 +121,7 @@ pub struct AgentLoop {
     max_parallel_tool_calls: usize,
     tool_scheduler: Box<dyn ToolScheduler>,
     turn_context: TurnContextRegistry,
+    deliverable_validators: DeliverableValidatorRegistry,
     next_turn_id: u64,
     use_vision_this_turn: bool,
     event_sink: Option<EventSink>,
@@ -251,6 +252,7 @@ impl AgentLoop {
             max_parallel_tool_calls: DEFAULT_MAX_PARALLEL_TOOL_CALLS,
             tool_scheduler: Box::new(BoundedToolScheduler),
             turn_context: TurnContextRegistry::default(),
+            deliverable_validators: DeliverableValidatorRegistry::with_defaults(),
             next_turn_id,
             use_vision_this_turn: false,
             event_sink: None,
@@ -522,6 +524,19 @@ impl AgentLoop {
     /// Remove a turn context provider by its stable registration name.
     pub fn unregister_context_provider(&mut self, name: &str) -> bool {
         self.turn_context.unregister(name)
+    }
+
+    /// Register a named deliverable validator for turn completion checks.
+    pub fn register_deliverable_validator(
+        &mut self,
+        validator: Rc<dyn DeliverableValidator>,
+    ) -> Result<(), String> {
+        self.deliverable_validators.register(validator)
+    }
+
+    /// Remove a deliverable validator by its stable registration name.
+    pub fn unregister_deliverable_validator(&mut self, name: &str) -> bool {
+        self.deliverable_validators.unregister(name)
     }
 
     pub fn with_context_edit(mut self, policy: ContextEditPolicy) -> Self {

@@ -6,7 +6,7 @@ use std::time::Duration;
 use wcx_provider::ModelResponse;
 use serde_json::{json, Value};
 
-use super::deliverable::DeliverableRequirement;
+use crate::deliverable_validator::DeliverableCheck;
 use super::tool_dispatch::{self, DispatchStop};
 use super::{dump_args, emit, trace, AgentLoop, EventSink, LoopEvent, TurnResult};
 use crate::hooks::{run_matching_hooks, HookEvent};
@@ -54,7 +54,7 @@ struct PromptContext {
     tool_query: String,
     runtime_notes: Vec<String>,
     trailing_runtime_notes: Vec<String>,
-    deliverable: Option<DeliverableRequirement>,
+    deliverables: Vec<Box<dyn DeliverableCheck>>,
 }
 
 pub(super) async fn run(
@@ -654,7 +654,9 @@ async fn prepare_prompt(
         }
     }
     Ok(PromptContext {
-        deliverable: DeliverableRequirement::detect(&tool_query, &agent.tools.ctx.workspace),
+        deliverables: agent
+            .deliverable_validators
+            .detect_all(&tool_query, &agent.tools.ctx.workspace),
         tool_query,
         runtime_notes,
         trailing_runtime_notes,
@@ -668,14 +670,15 @@ async fn request_model(
     state: &mut TurnState,
     sink: &mut Option<EventSink>,
 ) -> ModelResponse {
-    let deliverable_ready = prompt
-        .deliverable
-        .as_ref()
-        .and_then(|requirement| requirement.completed_path(&agent.tools.ctx.workspace))
-        .is_some();
+    let unsatisfied_deliverables: Vec<&dyn DeliverableCheck> = prompt
+        .deliverables
+        .iter()
+        .map(|check| check.as_ref())
+        .filter(|check| !check.is_satisfied(&agent.tools.ctx.workspace))
+        .collect();
     let force_convergence = state.tools_used.len() >= HARD_CONVERGENCE_TOOL_CALLS
         && state.tool_failures >= HARD_CONVERGENCE_FAILURES
-        && (prompt.deliverable.is_none() || deliverable_ready)
+        && unsatisfied_deliverables.is_empty()
         && !has_unfinished_plan(agent);
     let schemas = if force_convergence {
         Vec::new()
@@ -695,17 +698,17 @@ async fn request_model(
     notes.extend(prompt.runtime_notes.clone());
 
     let mut trailing_notes = prompt.trailing_runtime_notes.clone();
-    if prompt.deliverable.is_some() && !deliverable_ready {
-        trailing_notes.push(
-            "The user explicitly requested a generated PDF deliverable. Do not finish with research or Markdown only. Create or update a valid PDF file in this workspace during this turn, verify it, and include its path in the final answer. An unchanged PDF from an earlier turn does not satisfy this request."
-                .to_string(),
-        );
-    }
-    if state.deliverable_finish_rejections > 0 {
-        trailing_notes.push(format!(
-            "Your previous attempt to finish was rejected because no new or updated valid PDF existed. Stop further research and produce the requested PDF now (rejected attempts: {}).",
-            state.deliverable_finish_rejections
-        ));
+    for check in &unsatisfied_deliverables {
+        let reminder = check.requirement_reminder();
+        if !reminder.trim().is_empty() {
+            trailing_notes.push(reminder);
+        }
+        if state.deliverable_finish_rejections > 0 {
+            let rejection = check.rejection_reminder(state.deliverable_finish_rejections);
+            if !rejection.trim().is_empty() {
+                trailing_notes.push(rejection);
+            }
+        }
     }
     if state.tool_failures >= 4 {
         trailing_notes.push(format!(
@@ -823,12 +826,10 @@ fn finish_response(
     }
 
     state.consecutive_empty_responses = 0;
-    if prompt.deliverable.is_some()
-        && prompt
-            .deliverable
-            .as_ref()
-            .and_then(|requirement| requirement.completed_path(&agent.tools.ctx.workspace))
-            .is_none()
+    if prompt
+        .deliverables
+        .iter()
+        .any(|check| !check.is_satisfied(&agent.tools.ctx.workspace))
     {
         state.deliverable_finish_rejections += 1;
         return None;

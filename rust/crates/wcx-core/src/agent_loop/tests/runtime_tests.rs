@@ -660,3 +660,160 @@ async fn turn_deadline_preserves_user_message_and_clears_authority() {
         .any(|m| m["content"] == result.final_text));
     assert!(agent.tools.ctx.active_turn_id.get().is_none());
 }
+
+#[tokio::test]
+async fn unregistering_pdf_deliverable_validator_allows_finishing_without_pdf() {
+    let ws = tmpdir("unregister_pdf_validator");
+    let provider = ScriptedProvider::new(vec![ModelResponse {
+        content: "已整理好研究摘要。".into(),
+        ..Default::default()
+    }]);
+    let mut loop_ = build(&ws, Box::new(provider));
+
+    assert!(loop_.unregister_deliverable_validator("pdf"));
+    assert!(!loop_.unregister_deliverable_validator("pdf"));
+
+    let result = loop_
+        .run_turn(json!("调研这些资料，整理成个 PDF 给我"), None)
+        .await;
+
+    assert_eq!(result.stop_reason, "completed");
+    assert_eq!(result.iterations, 1);
+    assert_eq!(result.final_text, "已整理好研究摘要。");
+}
+
+#[tokio::test]
+async fn custom_deliverable_validator_gates_completion_and_injects_trailing_reminders() {
+    use crate::deliverable_validator::{DeliverableCheck, DeliverableValidator};
+    use std::path::Path;
+
+    struct CsvDeliverableCheck;
+    impl DeliverableCheck for CsvDeliverableCheck {
+        fn name(&self) -> &str {
+            "csv"
+        }
+
+        fn is_satisfied(&self, workspace: &Path) -> bool {
+            workspace.join("summary.csv").is_file()
+        }
+
+        fn requirement_reminder(&self) -> String {
+            "Custom CSV deliverable required: create summary.csv before finishing.".to_string()
+        }
+
+        fn rejection_reminder(&self, rejected_attempts: usize) -> String {
+            format!("CSV finish rejected; create summary.csv now (rejected attempts: {rejected_attempts}).")
+        }
+    }
+
+    struct CsvDeliverableValidator;
+    impl DeliverableValidator for CsvDeliverableValidator {
+        fn name(&self) -> &str {
+            "csv"
+        }
+
+        fn detect(&self, query: &str, _workspace: &Path) -> Option<Box<dyn DeliverableCheck>> {
+            query
+                .contains("summary.csv")
+                .then(|| Box::new(CsvDeliverableCheck) as Box<dyn DeliverableCheck>)
+        }
+    }
+
+    struct RecordingScriptedProvider {
+        calls: Cell<usize>,
+        captured: Rc<RefCell<Vec<Vec<Value>>>>,
+    }
+
+    #[async_trait(?Send)]
+    impl Provider for RecordingScriptedProvider {
+        fn model(&self) -> &str {
+            "recording-scripted"
+        }
+
+        async fn chat(&self, messages: &[Value], _t: &[Value], _r: Option<&str>) -> ModelResponse {
+            let idx = self.calls.get();
+            self.calls.set(idx + 1);
+            self.captured.borrow_mut().push(messages.to_vec());
+            match idx {
+                0 => ModelResponse {
+                    content: "初步总结完成了".into(),
+                    ..Default::default()
+                },
+                1 => assistant_toolcall(vec![tc(
+                    "csv-1",
+                    "apply_patch",
+                    json!({
+                        "patch": "*** Begin Patch\n*** Add File: summary.csv\n+k,v\n+a,1\n*** End Patch"
+                    }),
+                )]),
+                _ => ModelResponse {
+                    content: "已生成 summary.csv".into(),
+                    ..Default::default()
+                },
+            }
+        }
+    }
+
+    let ws = tmpdir("custom_csv_deliverable");
+    let captured = Rc::new(RefCell::new(Vec::new()));
+    let mut loop_ = build(
+        &ws,
+        Box::new(RecordingScriptedProvider {
+            calls: Cell::new(0),
+            captured: captured.clone(),
+        }),
+    );
+    loop_
+        .register_deliverable_validator(Rc::new(CsvDeliverableValidator))
+        .unwrap();
+
+    let result = loop_
+        .run_turn(json!("请生成 summary.csv 汇总表"), None)
+        .await;
+
+    assert_eq!(result.stop_reason, "completed");
+    assert_eq!(result.iterations, 3);
+    assert!(ws.join("summary.csv").is_file());
+    assert_eq!(result.final_text, "已生成 summary.csv");
+
+    let calls = captured.borrow();
+    assert_eq!(calls.len(), 3);
+
+    // Reminder stays in the trailing message, never polluting role=system.
+    for (idx, call_messages) in calls.iter().take(2).enumerate() {
+        let system_joined: String = call_messages
+            .iter()
+            .filter(|m| m["role"] == "system")
+            .filter_map(|m| m["content"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !system_joined.contains("Custom CSV deliverable required"),
+            "call {idx} leaked deliverable reminder into system prefix"
+        );
+        let tail = call_messages
+            .last()
+            .and_then(|m| m["content"].as_str())
+            .unwrap_or("");
+        assert!(
+            tail.contains("Custom CSV deliverable required"),
+            "call {idx} missing trailing requirement reminder: {tail}"
+        );
+    }
+
+    // Call 2 must carry the rejection reminder; Call 3 (after file exists) must not.
+    let call2_tail = calls[1].last().and_then(|m| m["content"].as_str()).unwrap_or("");
+    assert!(
+        call2_tail.contains("rejected attempts: 1"),
+        "call 2 missing rejection reminder: {call2_tail}"
+    );
+    let call3_tail = calls[2].last().and_then(|m| m["content"].as_str()).unwrap_or("");
+    assert!(
+        !call3_tail.contains("Custom CSV deliverable required"),
+        "call 3 still carried satisfied requirement reminder: {call3_tail}"
+    );
+    assert!(
+        !call3_tail.contains("CSV finish rejected"),
+        "call 3 still carried satisfied rejection reminder: {call3_tail}"
+    );
+}
