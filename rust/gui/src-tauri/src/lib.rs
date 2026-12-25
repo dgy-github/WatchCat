@@ -4502,7 +4502,6 @@ async fn agent_mail_status(
     .await
     .map_err(|error| format!("读取 Agent Mail 状态失败：{error}"))?
 }
-}
 
 fn configured_workspace() -> Result<(Config, PathBuf), String> {
     let cfg = load_config(Overrides {
