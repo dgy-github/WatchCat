@@ -347,7 +347,7 @@ impl Tool for ComputerActTool {
     }
 
     fn description(&self) -> &str {
-        "Perform one guarded desktop action (focus_window, launch_app, invoke_ref, set_text_ref, type_text, click_point, hotkey, scroll). Always bound to expected_observation_id and expected_hwnd for input actions. set_text_ref auto-falls back to clipboard paste on Electron inputs. type_text pastes Unicode/Chinese text into the focused input and optionally presses Enter. launch_app only permits apps listed in computer.allowed_processes. Immediately yields if the user moves the mouse or presses a key."
+        "Perform one guarded desktop action (focus_window, launch_app, invoke_ref, set_text_ref, type_text, click_point, hotkey, scroll). Always bound to expected_observation_id and expected_hwnd for input actions. set_text_ref focuses and clicks the element center, pastes Unicode/Chinese text via clipboard, and optionally presses Enter (press_enter=true). type_text pastes Unicode/Chinese text into the focused input and optionally presses Enter. launch_app only permits apps listed in computer.allowed_processes. Immediately yields if the user moves the mouse or presses a key."
     }
 
     fn parameters(&self) -> Value {
@@ -364,7 +364,7 @@ impl Tool for ComputerActTool {
                 "expected_hwnd": { "type": "integer", "description": "Required foreground_hwnd from computer_observe." },
                 "ref_id": { "type": "string", "description": "UIA element ref_id (e.g. u1)." },
                 "text": { "type": "string", "description": "Non-secret text for set_text_ref or type_text (supports Unicode/Chinese)." },
-                "press_enter": { "type": "boolean", "description": "For type_text: press Enter after pasting (default false)." },
+                "press_enter": { "type": "boolean", "description": "For set_text_ref or type_text: press Enter after pasting (default false)." },
                 "x": { "type": "integer", "description": "Screen X coordinate for click_point." },
                 "y": { "type": "integer", "description": "Screen Y coordinate for click_point." },
                 "double": { "type": "boolean", "description": "Double-click flag for click_point." },
@@ -528,6 +528,10 @@ fn parse_desktop_action(args: &Value) -> Result<DesktopAction, String> {
                 .and_then(Value::as_str)
                 .ok_or_else(|| "'text' is required".to_string())?
                 .to_string(),
+            press_enter: args
+                .get("press_enter")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
         }),
         "type_text" => Ok(DesktopAction::TypeText {
             expected_observation_id: required_str(args, "expected_observation_id")?,

@@ -86,6 +86,8 @@ pub enum DesktopAction {
         expected_hwnd: u64,
         ref_id: String,
         text: String,
+        #[serde(default)]
+        press_enter: bool,
     },
     TypeText {
         expected_observation_id: String,
@@ -738,6 +740,7 @@ pub struct GuardedComputerController<C: ComputerController, M: PhysicalInputMoni
     policy: ComputerPolicy,
     last_observation: RefCell<Option<DesktopObservation>>,
     last_input_tick_at_observe: Cell<Option<u64>>,
+    last_synthetic_input_tick: Cell<Option<u64>>,
     pending_reconciliation: Cell<bool>,
 }
 
@@ -749,6 +752,7 @@ impl<C: ComputerController, M: PhysicalInputMonitor> GuardedComputerController<C
             policy,
             last_observation: RefCell::new(None),
             last_input_tick_at_observe: Cell::new(None),
+            last_synthetic_input_tick: Cell::new(None),
             pending_reconciliation: Cell::new(false),
         }
     }
@@ -771,6 +775,11 @@ impl<C: ComputerController, M: PhysicalInputMonitor> GuardedComputerController<C
 
     fn check_human_preemption(&self) -> Result<InputActivitySnapshot, ComputerGuardError> {
         let snap = self.monitor.snapshot();
+        // WatchCat's own synthetic mouse_event / SendKeys updates GetLastInputInfo().dwTime.
+        // Never self-preempt on that exact synthetic tick; any newer human tick still preempts.
+        if self.last_synthetic_input_tick.get() == Some(snap.last_input_tick) {
+            return Ok(snap);
+        }
         if snap.idle_ms < self.policy.physical_preempt_ms {
             return Err(ComputerGuardError::HumanPreempted {
                 idle_ms: snap.idle_ms,
@@ -808,6 +817,13 @@ impl<C: ComputerController, M: PhysicalInputMonitor> GuardedComputerController<C
             });
         }
         let snap = self.monitor.snapshot();
+        if self
+            .last_synthetic_input_tick
+            .get()
+            .is_some_and(|syn| snap.last_input_tick != syn)
+        {
+            self.last_synthetic_input_tick.set(None);
+        }
         self.pending_reconciliation.set(false);
         self.last_input_tick_at_observe
             .set(Some(snap.last_input_tick));
@@ -1054,6 +1070,8 @@ impl<C: ComputerController, M: PhysicalInputMonitor> GuardedComputerController<C
 
         let snap_after = self.monitor.snapshot();
         self.pending_reconciliation.set(false);
+        self.last_synthetic_input_tick
+            .set(Some(snap_after.last_input_tick));
         self.last_input_tick_at_observe
             .set(Some(snap_after.last_input_tick));
         self.last_observation.replace(Some(after.clone()));
@@ -1215,6 +1233,23 @@ Start-Sleep -Milliseconds 350
     }
 
 #[cfg(windows)]
+const UIA_DPI_AWARE_PS: &str = r#"
+Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+public static class WcxDpi {
+  [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr value);
+  [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+}
+"@
+try {
+  if (-not [WcxDpi]::SetProcessDpiAwarenessContext([IntPtr](-4))) { [void][WcxDpi]::SetProcessDPIAware() }
+} catch {
+  try { [void][WcxDpi]::SetProcessDPIAware() } catch {}
+}
+"#;
+
+#[cfg(windows)]
 const UIA_FILTER_HEADER_PS: &str = r#"
 $maxScan = [Math]::Min($found.Count, 2500)
 $skipTypes = @("ControlType.Pane","ControlType.Group","ControlType.Custom","ControlType.Document","ControlType.Image","ControlType.Separator","ControlType.ScrollBar","ControlType.Header","ControlType.HeaderItem","ControlType.Window")
@@ -1233,6 +1268,7 @@ const UIA_FILTER_CHECK_PS: &str = r#"
 
 #[cfg(windows)]
 const UIA_OBSERVE_SCRIPT_BODY: &str = r#"
+__DPI__
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, System.Drawing, System.Windows.Forms
 $hwnd = [IntPtr]::new([int64]$env:_WCX_UIA_HWND)
 $shot = $env:_WCX_UIA_SHOT
@@ -1270,6 +1306,7 @@ $items | ConvertTo-Json -Compress -Depth 3
 
 #[cfg(windows)]
 const UIA_ACTION_SCRIPT_BODY: &str = r#"
+__DPI__
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, System.Windows.Forms
 Add-Type @"
 using System;
@@ -1302,13 +1339,18 @@ switch ($mode) {
     [System.Windows.Forms.SendKeys]::SendWait($env:_WCX_UIA_KEYS)
   }
   "type_text" {
-    Set-Clipboard -Value $env:_WCX_UIA_TEXT
-    Start-Sleep -Milliseconds 80
-    [System.Windows.Forms.SendKeys]::SendWait("^v")
+    [void][WcxInput]::SetForegroundWindow($hwnd)
+    Start-Sleep -Milliseconds 100
+    if (-not [string]::IsNullOrEmpty($env:_WCX_UIA_TEXT)) {
+      [System.Windows.Forms.Clipboard]::SetText($env:_WCX_UIA_TEXT)
+      Start-Sleep -Milliseconds 80
+      [System.Windows.Forms.SendKeys]::SendWait("^v")
+    }
     if ($env:_WCX_UIA_ENTER -eq "true") {
       Start-Sleep -Milliseconds 120
       [System.Windows.Forms.SendKeys]::SendWait("{ENTER}")
     }
+    Start-Sleep -Milliseconds 250
   }
   default {
     $el = [System.Windows.Automation.AutomationElement]::FromHandle($hwnd)
@@ -1339,22 +1381,27 @@ __CHECK__
         [WcxInput]::mouse_event(0x0004, 0, 0, 0, [UIntPtr]::Zero)
       }
     } elseif ($mode -eq "set_text_ref") {
-      $valPat = $null
-      if ($target.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$valPat)) {
-        $valPat.SetValue($env:_WCX_UIA_TEXT)
-      } else {
-        $r = $target.Current.BoundingRectangle
-        if ($r.IsEmpty -or $r.Width -le 0 -or $r.Height -le 0) { throw "UIA element has empty bounds" }
+      [void][WcxInput]::SetForegroundWindow($hwnd)
+      try { $target.SetFocus() } catch {}
+      $r = $target.Current.BoundingRectangle
+      if (-not $r.IsEmpty -and $r.Width -gt 0 -and $r.Height -gt 0) {
         $cx = [int]($r.Left + ($r.Width / 2))
         $cy = [int]($r.Top + ($r.Height / 2))
         [void][WcxInput]::SetCursorPos($cx, $cy)
         [WcxInput]::mouse_event(0x0002, 0, 0, 0, [UIntPtr]::Zero)
         [WcxInput]::mouse_event(0x0004, 0, 0, 0, [UIntPtr]::Zero)
-        Start-Sleep -Milliseconds 120
-        Set-Clipboard -Value $env:_WCX_UIA_TEXT
+      }
+      Start-Sleep -Milliseconds 150
+      if (-not [string]::IsNullOrEmpty($env:_WCX_UIA_TEXT)) {
+        [System.Windows.Forms.Clipboard]::SetText($env:_WCX_UIA_TEXT)
         Start-Sleep -Milliseconds 80
         [System.Windows.Forms.SendKeys]::SendWait("^v")
       }
+      if ($env:_WCX_UIA_ENTER -eq "true") {
+        Start-Sleep -Milliseconds 120
+        [System.Windows.Forms.SendKeys]::SendWait("{ENTER}")
+      }
+      Start-Sleep -Milliseconds 250
     }
   }
 }
@@ -1371,6 +1418,7 @@ __CHECK__
         let obs_id = next_observation_id();
         let shot_path = self.policy.evidence_dir.join(format!("{obs_id}.png"));
         let script = Self::UIA_OBSERVE_SCRIPT_BODY
+            .replace("__DPI__", Self::UIA_DPI_AWARE_PS)
             .replace("__HEADER__", Self::UIA_FILTER_HEADER_PS)
             .replace("__CHECK__", Self::UIA_FILTER_CHECK_PS);
         let out = tokio::process::Command::new("powershell.exe")
@@ -1557,6 +1605,7 @@ Start-Sleep -Milliseconds 800
             let mode = action.kind_name();
             let mut cmd = tokio::process::Command::new("powershell.exe");
             let script = Self::UIA_ACTION_SCRIPT_BODY
+                .replace("__DPI__", Self::UIA_DPI_AWARE_PS)
                 .replace("__HEADER__", Self::UIA_FILTER_HEADER_PS)
                 .replace("__CHECK__", Self::UIA_FILTER_CHECK_PS);
             cmd.args([
@@ -1573,8 +1622,15 @@ Start-Sleep -Milliseconds 800
                 DesktopAction::InvokeRef { ref_id, .. } => {
                     cmd.env("_WCX_UIA_REF_ID", ref_id);
                 }
-                DesktopAction::SetTextRef { ref_id, text, .. } => {
-                    cmd.env("_WCX_UIA_REF_ID", ref_id).env("_WCX_UIA_TEXT", text);
+                DesktopAction::SetTextRef {
+                    ref_id,
+                    text,
+                    press_enter,
+                    ..
+                } => {
+                    cmd.env("_WCX_UIA_REF_ID", ref_id)
+                        .env("_WCX_UIA_TEXT", text)
+                        .env("_WCX_UIA_ENTER", if *press_enter { "true" } else { "false" });
                 }
                 DesktopAction::TypeText {
                     text, press_enter, ..
@@ -1620,7 +1676,7 @@ Start-Sleep -Milliseconds 800
                     String::from_utf8_lossy(&out.stderr).trim()
                 ));
             }
-            self.observe(None).await
+            self.observe(action.expected_hwnd()).await
         }
         #[cfg(not(windows))]
         {

@@ -274,6 +274,7 @@ async fn hotkeys_secrets_timeout_reconciliation_and_missing_evidence_are_enforce
                 expected_hwnd: 42,
                 ref_id: "u1".into(),
                 text: "password=supersecret".into(),
+                press_enter: false,
             },
             None,
         )
@@ -504,4 +505,79 @@ async fn benign_screen_hash_change_does_not_drift_and_type_text_rejects_secrets(
         .await
         .unwrap_err();
     assert!(matches!(err_drift, ComputerGuardError::DesktopDrift { .. }));
+}
+
+#[tokio::test]
+async fn synthetic_input_tick_does_not_self_preempt_but_new_human_tick_does() {
+    let tmp = tempfile::tempdir().unwrap();
+    let snap = Rc::new(Cell::new(InputActivitySnapshot {
+        last_input_tick: 100,
+        idle_ms: 10_000,
+    }));
+    let obs1 = make_desktop_obs("d1", 42, "ms-teams.exe", "Teams", "h1", sample_uia());
+    let obs2 = make_desktop_obs("d2", 42, "ms-teams.exe", "Teams", "h2", sample_uia());
+    let obs3 = make_desktop_obs("d3", 42, "ms-teams.exe", "Teams", "h3", sample_uia());
+    let guard = GuardedComputerController::new(
+        FakeDesktop::new(obs1),
+        FakeMonitor { snap: snap.clone() },
+        policy(tmp.path(), false, 5_000),
+    );
+    guard.observe_guarded(None).await.unwrap();
+
+    // First action completes while OS idle is high.
+    guard.inner.push_observe(obs2.clone());
+    guard.inner.push_observe(obs2);
+    let out1 = guard
+        .execute_guarded(
+            DesktopAction::ClickPoint {
+                expected_observation_id: "d1".into(),
+                expected_hwnd: 42,
+                x: 100,
+                y: 200,
+                double: false,
+            },
+            None,
+        )
+        .await
+        .expect("first action succeeds");
+
+    // Simulate OS GetLastInputInfo returning the exact tick WatchCat recorded at end of #1
+    // (even if idle_ms == 0 right after click).
+    snap.set(InputActivitySnapshot {
+        last_input_tick: 100,
+        idle_ms: 0,
+    });
+    guard.inner.push_observe(obs3.clone());
+    guard.inner.push_observe(obs3);
+    let out2 = guard
+        .execute_guarded(
+            DesktopAction::TypeText {
+                expected_observation_id: out1.observation.observation_id,
+                expected_hwnd: 42,
+                text: "老登起飞".into(),
+                press_enter: true,
+            },
+            None,
+        )
+        .await
+        .expect("synthetic tick must not self-preempt next action");
+
+    // Now a genuine human input moves last_input_tick forward -> MUST preempt immediately.
+    snap.set(InputActivitySnapshot {
+        last_input_tick: 999,
+        idle_ms: 10,
+    });
+    let err = guard
+        .execute_guarded(
+            DesktopAction::TypeText {
+                expected_observation_id: out2.observation.observation_id,
+                expected_hwnd: 42,
+                text: "blocked".into(),
+                press_enter: false,
+            },
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ComputerGuardError::HumanPreempted { .. }));
 }
