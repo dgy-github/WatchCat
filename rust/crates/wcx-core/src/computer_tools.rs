@@ -258,7 +258,7 @@ impl Tool for ComputerObserveTool {
     }
 
     fn description(&self) -> &str {
-        "Observe a desktop window via Windows UI Automation (HWND, process, title, UIA tree digest, screen hash, element refs, screenshot evidence) and enumerate open_windows. Pass process_name or window_title_contains to auto-locate background/minimized windows (e.g. Microsoft Teams); use computer_act with focus_window or launch_app to bring a window to the front."
+        "Observe a desktop window via Windows UI Automation (HWND, process, title, UIA tree digest, screen hash, element refs, screenshot evidence) and enumerate open_windows. Pass process_name or window_title_contains to auto-locate background/minimized windows (e.g. Microsoft Teams); use computer_act with focus_window or launch_app to bring a window to the front. Do NOT call read_file on screenshot_path (.png); screenshots are automatically attached to replies."
     }
 
     fn parameters(&self) -> Value {
@@ -347,7 +347,7 @@ impl Tool for ComputerActTool {
     }
 
     fn description(&self) -> &str {
-        "Perform one guarded desktop action (focus_window, launch_app, invoke_ref, set_text_ref, type_text, click_point, hotkey, scroll). Always bound to expected_observation_id and expected_hwnd for input actions. set_text_ref focuses and clicks the element center, pastes Unicode/Chinese text via clipboard, and optionally presses Enter (press_enter=true). type_text pastes Unicode/Chinese text into the focused input and optionally presses Enter. launch_app only permits apps listed in computer.allowed_processes. Immediately yields if the user moves the mouse or presses a key."
+        "Perform one guarded desktop action (focus_window, launch_app, invoke_ref, set_text_ref, type_text, click_point, hotkey, scroll). Always bound to expected_observation_id and expected_hwnd for input actions. Prefer set_text_ref with press_enter=true to focus, paste Unicode/Chinese text via clipboard, and send in one step. type_text pastes Unicode/Chinese text into the focused input and optionally presses Enter. launch_app only permits apps listed in computer.allowed_processes. Do NOT call read_file on screenshot_path (.png); screenshots are automatically attached to replies. Immediately yields if the user moves the mouse or presses a key."
     }
 
     fn parameters(&self) -> Value {

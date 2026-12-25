@@ -581,3 +581,77 @@ async fn synthetic_input_tick_does_not_self_preempt_but_new_human_tick_does() {
         .unwrap_err();
     assert!(matches!(err, ComputerGuardError::HumanPreempted { .. }));
 }
+
+#[tokio::test]
+async fn quick_foreground_check_skips_preflight_observe_and_blocks_switched_window() {
+    struct FastCheckDesktop {
+        base: FakeDesktop,
+        fg: Cell<(u64, &'static str, &'static str)>,
+        observe_calls: Rc<Cell<usize>>,
+    }
+    #[async_trait(?Send)]
+    impl ComputerController for FastCheckDesktop {
+        fn quick_foreground_check(&self) -> Option<(u64, String, String)> {
+            let (h, p, t) = self.fg.get();
+            Some((h, p.to_string(), t.to_string()))
+        }
+        async fn observe(&self, target_hwnd: Option<u64>) -> Result<DesktopObservation, String> {
+            self.observe_calls.set(self.observe_calls.get() + 1);
+            self.base.observe(target_hwnd).await
+        }
+        async fn execute(&self, action: DesktopAction) -> Result<DesktopObservation, String> {
+            self.base.execute(action).await
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let snap = Rc::new(Cell::new(InputActivitySnapshot {
+        last_input_tick: 100,
+        idle_ms: 10_000,
+    }));
+    let obs1 = make_desktop_obs("d1", 42, "ms-teams.exe", "Teams", "h1", sample_uia());
+    let observe_calls = Rc::new(Cell::new(0));
+    let guard = GuardedComputerController::new(
+        FastCheckDesktop {
+            base: FakeDesktop::new(obs1),
+            fg: Cell::new((42, "ms-teams.exe", "Teams")),
+            observe_calls: observe_calls.clone(),
+        },
+        FakeMonitor { snap },
+        policy(tmp.path(), false, 5_000),
+    );
+    guard.observe_guarded(None).await.unwrap();
+    assert_eq!(observe_calls.get(), 1);
+
+    // Non-ref action uses 0.1ms quick check and skips redundant pre-flight observe.
+    let out = guard
+        .execute_guarded(
+            DesktopAction::TypeText {
+                expected_observation_id: "d1".into(),
+                expected_hwnd: 42,
+                text: "hello".into(),
+                press_enter: true,
+            },
+            None,
+        )
+        .await
+        .expect("fast check succeeds");
+    assert_eq!(observe_calls.get(), 1, "must skip redundant pre-flight observe");
+
+    // Window switched to another hwnd -> fast drift rejection without running execute.
+    guard.inner.fg.set((99, "notepad.exe", "Other"));
+    let err = guard
+        .execute_guarded(
+            DesktopAction::TypeText {
+                expected_observation_id: out.observation.observation_id,
+                expected_hwnd: 42,
+                text: "should-block".into(),
+                press_enter: false,
+            },
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ComputerGuardError::DesktopDrift { .. }));
+    assert_eq!(guard.inner.base.executed_count(), 1);
+}

@@ -732,6 +732,11 @@ pub trait ComputerController {
     fn list_windows(&self) -> Result<Vec<DesktopWindowSummary>, String> {
         Ok(Vec::new())
     }
+    /// Fast native foreground-window check (hwnd, process_name, window_title)
+    /// used to skip redundant full UIA pre-flight observations on non-ref actions.
+    fn quick_foreground_check(&self) -> Option<(u64, String, String)> {
+        None
+    }
 }
 
 pub struct GuardedComputerController<C: ComputerController, M: PhysicalInputMonitor> {
@@ -951,71 +956,121 @@ impl<C: ComputerController, M: PhysicalInputMonitor> GuardedComputerController<C
                 }
             }
 
-            // Re-observe live desktop right before mutating.
-            let live_timeout = Duration::from_millis(self.policy.action_timeout_ms);
-            let live = tokio::time::timeout(live_timeout, self.inner.observe(Some(expected_hwnd)))
-                .await
-                .map_err(|_| {
-                    ComputerGuardError::Transport(
-                        "pre-flight desktop observation timed out".to_string(),
-                    )
-                })?
-                .map_err(ComputerGuardError::Transport)?;
-
-            // Check physical preemption again right after pre-flight observe.
-            self.check_human_preemption()?;
-
-            // Enforce protected window blacklist on live window before any input.
-            self.policy
-                .check_window_allowed(&live.process_name, &live.window_title)
-                .map_err(|reason| ComputerGuardError::ProtectedWindowBlocked {
-                    process_name: live.process_name.clone(),
-                    window_title: live.window_title.clone(),
-                    reason,
-                })?;
-
-            let ref_drifted = match &action {
-                DesktopAction::InvokeRef { ref_id, .. }
-                | DesktopAction::SetTextRef { ref_id, .. } => {
-                    if live.uia_tree_digest == expected_obs.uia_tree_digest {
-                        false
-                    } else {
-                        let exp_el = expected_obs.elements.iter().find(|e| e.ref_id == *ref_id);
-                        let live_el = live.elements.iter().find(|e| e.ref_id == *ref_id);
-                        match (exp_el, live_el) {
-                            (Some(e), Some(l)) => e.control_type != l.control_type || e.name != l.name,
-                            _ => true,
-                        }
+            // Fast native Win32 pre-flight check for non-ref actions (~0.1ms) avoids a
+            // redundant full UIA + screenshot pass before every click/type/hotkey.
+            let is_non_ref = matches!(
+                action,
+                DesktopAction::ClickPoint { .. }
+                    | DesktopAction::TypeText { .. }
+                    | DesktopAction::Hotkey { .. }
+                    | DesktopAction::Scroll { .. }
+            );
+            let fast_live = is_non_ref
+                .then(|| self.inner.quick_foreground_check())
+                .flatten();
+            if let Some((live_hwnd, live_proc, live_title)) = fast_live {
+                self.check_human_preemption()?;
+                self.policy
+                    .check_window_allowed(&live_proc, &live_title)
+                    .map_err(|reason| ComputerGuardError::ProtectedWindowBlocked {
+                        process_name: live_proc.clone(),
+                        window_title: live_title.clone(),
+                        reason,
+                    })?;
+                if live_hwnd != expected_hwnd {
+                    let reason = format!(
+                        "foreground window switched from hwnd={expected_hwnd} to hwnd={live_hwnd}"
+                    );
+                    let mut drifted = expected_obs.clone();
+                    drifted.observation_id = "preflight-drift".to_string();
+                    drifted.foreground_hwnd = live_hwnd;
+                    drifted.process_name = live_proc;
+                    drifted.window_title = live_title;
+                    self.last_observation.replace(Some(drifted.clone()));
+                    if approval.is_some() {
+                        return Err(ComputerGuardError::ApprovalStale {
+                            expected_observation_id: expected_id.to_string(),
+                            current_observation_id: drifted.observation_id,
+                            reason,
+                        });
                     }
-                }
-                _ => false,
-            };
-            // Do not fail on benign cursor-blink / live-clock `screen_hash` diffs alone;
-            // `evidence.screen_changed` still reports visual change after execution.
-            let drifted = live.foreground_hwnd != expected_hwnd || ref_drifted;
-            if drifted {
-                let reason = if live.foreground_hwnd != expected_hwnd {
-                    format!(
-                        "foreground window switched from hwnd={expected_hwnd} to hwnd={}",
-                        live.foreground_hwnd
-                    )
-                } else {
-                    "target UIA element changed since observation".to_string()
-                };
-                self.last_observation.replace(Some(live.clone()));
-                if approval.is_some() {
-                    return Err(ComputerGuardError::ApprovalStale {
+                    return Err(ComputerGuardError::DesktopDrift {
                         expected_observation_id: expected_id.to_string(),
-                        current_observation_id: live.observation_id,
+                        expected_hwnd,
+                        current_observation: Box::new(drifted),
                         reason,
                     });
                 }
-                return Err(ComputerGuardError::DesktopDrift {
-                    expected_observation_id: expected_id.to_string(),
-                    expected_hwnd,
-                    current_observation: Box::new(live),
-                    reason,
-                });
+            } else {
+                // Re-observe live desktop right before mutating.
+                let live_timeout = Duration::from_millis(self.policy.action_timeout_ms);
+                let live =
+                    tokio::time::timeout(live_timeout, self.inner.observe(Some(expected_hwnd)))
+                        .await
+                        .map_err(|_| {
+                            ComputerGuardError::Transport(
+                                "pre-flight desktop observation timed out".to_string(),
+                            )
+                        })?
+                        .map_err(ComputerGuardError::Transport)?;
+
+                // Check physical preemption again right after pre-flight observe.
+                self.check_human_preemption()?;
+
+                // Enforce protected window blacklist on live window before any input.
+                self.policy
+                    .check_window_allowed(&live.process_name, &live.window_title)
+                    .map_err(|reason| ComputerGuardError::ProtectedWindowBlocked {
+                        process_name: live.process_name.clone(),
+                        window_title: live.window_title.clone(),
+                        reason,
+                    })?;
+
+                let ref_drifted = match &action {
+                    DesktopAction::InvokeRef { ref_id, .. }
+                    | DesktopAction::SetTextRef { ref_id, .. } => {
+                        if live.uia_tree_digest == expected_obs.uia_tree_digest {
+                            false
+                        } else {
+                            let exp_el = expected_obs.elements.iter().find(|e| e.ref_id == *ref_id);
+                            let live_el = live.elements.iter().find(|e| e.ref_id == *ref_id);
+                            match (exp_el, live_el) {
+                                (Some(e), Some(l)) => {
+                                    e.control_type != l.control_type || e.name != l.name
+                                }
+                                _ => true,
+                            }
+                        }
+                    }
+                    _ => false,
+                };
+                // Do not fail on benign cursor-blink / live-clock `screen_hash` diffs alone;
+                // `evidence.screen_changed` still reports visual change after execution.
+                let drifted = live.foreground_hwnd != expected_hwnd || ref_drifted;
+                if drifted {
+                    let reason = if live.foreground_hwnd != expected_hwnd {
+                        format!(
+                            "foreground window switched from hwnd={expected_hwnd} to hwnd={}",
+                            live.foreground_hwnd
+                        )
+                    } else {
+                        "target UIA element changed since observation".to_string()
+                    };
+                    self.last_observation.replace(Some(live.clone()));
+                    if approval.is_some() {
+                        return Err(ComputerGuardError::ApprovalStale {
+                            expected_observation_id: expected_id.to_string(),
+                            current_observation_id: live.observation_id,
+                            reason,
+                        });
+                    }
+                    return Err(ComputerGuardError::DesktopDrift {
+                        expected_observation_id: expected_id.to_string(),
+                        expected_hwnd,
+                        current_observation: Box::new(live),
+                        reason,
+                    });
+                }
             }
             expected_obs
         } else {
@@ -1093,10 +1148,408 @@ impl<C: ComputerController, M: PhysicalInputMonitor> GuardedComputerController<C
 
 // ── Windows UI Automation Controller ─────────────────────────────────────────
 
-/// Concrete Windows UIA + screenshot adapter.
-/// Uses Win32 APIs directly for window metadata and a parameterized PowerShell
-/// UIAutomation bridge (all inputs passed via environment variables) for
-/// control invocation and screenshot evidence capture.
+#[cfg(windows)]
+const UIA_PERSISTENT_WORKER_PS: &str = r#"
+$ErrorActionPreference = "Stop"
+[Console]::InputEncoding = [System.Text.UTF8Encoding]::new($false)
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+public static class WcxDpi {
+  [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr value);
+  [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+}
+"@
+try {
+  if (-not [WcxDpi]::SetProcessDpiAwarenessContext([IntPtr](-4))) { [void][WcxDpi]::SetProcessDPIAware() }
+} catch {
+  try { [void][WcxDpi]::SetProcessDPIAware() } catch {}
+}
+Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, System.Drawing, System.Windows.Forms
+Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+public static class WcxNative {
+  [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hWnd);
+  [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+  [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+  [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);
+  [DllImport("user32.dll")] public static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
+  [DllImport("user32.dll")] public static extern bool BringWindowToTop(IntPtr hWnd);
+  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
+  [DllImport("user32.dll")] public static extern bool SetCursorPos(int X, int Y);
+  [DllImport("user32.dll")] public static extern void mouse_event(uint dwFlags, int dx, int dy, int dwData, UIntPtr dwExtraInfo);
+}
+"@
+$skipTypes = @("ControlType.Pane","ControlType.Group","ControlType.Custom","ControlType.Document","ControlType.Image","ControlType.Separator","ControlType.ScrollBar","ControlType.Header","ControlType.HeaderItem","ControlType.Window")
+function Write-JsonLine($obj) {
+  $json = ConvertTo-Json -InputObject $obj -Compress -Depth 5
+  [Console]::Out.WriteLine($json)
+  [Console]::Out.Flush()
+}
+function Find-TargetRef($hwndPtr, $refId) {
+  $el = [System.Windows.Automation.AutomationElement]::FromHandle($hwndPtr)
+  $found = $el.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
+  $maxScan = [Math]::Min($found.Count, 2500)
+  $idx = 1
+  for ($i = 0; $i -lt $maxScan -and $idx -le 400; $i++) {
+    $c = $found.Item($i)
+    $rect = $c.Current.BoundingRectangle
+    if ($rect.IsEmpty -or $rect.Width -le 0 -or $rect.Height -le 0) { continue }
+    $ct = [string]$c.Current.ControlType.ProgrammaticName
+    $nm = ([string]$c.Current.Name).Trim()
+    $aid = ([string]$c.Current.AutomationId).Trim()
+    if ([string]::IsNullOrEmpty($nm) -and ($skipTypes -contains $ct)) { continue }
+    if ([string]::IsNullOrEmpty($nm) -and [string]::IsNullOrEmpty($aid) -and $ct -ne "ControlType.Edit") { continue }
+    if ("u$idx" -eq $refId) { return $c }
+    $idx++
+  }
+  return $null
+}
+function Focus-Hwnd($hwndPtr) {
+  $cmd = if ([WcxNative]::IsIconic($hwndPtr)) { 9 } else { 5 }
+  [void][WcxNative]::ShowWindow($hwndPtr, $cmd)
+  $fg = [WcxNative]::GetForegroundWindow()
+  $fgPid = [uint32]0
+  $tgtPid = [uint32]0
+  $fgTid = [WcxNative]::GetWindowThreadProcessId($fg, [ref]$fgPid)
+  $tgtTid = [WcxNative]::GetWindowThreadProcessId($hwndPtr, [ref]$tgtPid)
+  if ($fgTid -ne 0 -and $tgtTid -ne 0 -and $fgTid -ne $tgtTid) {
+    [void][WcxNative]::AttachThreadInput($fgTid, $tgtTid, $true)
+    [void][WcxNative]::BringWindowToTop($hwndPtr)
+    [void][WcxNative]::SetForegroundWindow($hwndPtr)
+    [void][WcxNative]::AttachThreadInput($fgTid, $tgtTid, $false)
+  } else {
+    [void][WcxNative]::BringWindowToTop($hwndPtr)
+    [void][WcxNative]::SetForegroundWindow($hwndPtr)
+  }
+}
+Write-JsonLine @{ ready = $true }
+while ($null -ne ($line = [Console]::In.ReadLine())) {
+  if ([string]::IsNullOrWhiteSpace($line)) { continue }
+  try {
+    $req = $line | ConvertFrom-Json
+    $op = [string]$req.op
+    switch ($op) {
+      "observe" {
+        $hwndPtr = [IntPtr]::new([int64]$req.hwnd)
+        $shot = [string]$req.shot
+        $el = [System.Windows.Automation.AutomationElement]::FromHandle($hwndPtr)
+        $found = $el.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
+        $maxScan = [Math]::Min($found.Count, 2500)
+        $items = New-Object System.Collections.ArrayList
+        $idx = 1
+        for ($i = 0; $i -lt $maxScan -and $idx -le 400; $i++) {
+          $c = $found.Item($i)
+          $rect = $c.Current.BoundingRectangle
+          if ($rect.IsEmpty -or $rect.Width -le 0 -or $rect.Height -le 0) { continue }
+          $ct = [string]$c.Current.ControlType.ProgrammaticName
+          $nm = ([string]$c.Current.Name).Trim()
+          $aid = ([string]$c.Current.AutomationId).Trim()
+          if ([string]::IsNullOrEmpty($nm) -and ($skipTypes -contains $ct)) { continue }
+          if ([string]::IsNullOrEmpty($nm) -and [string]::IsNullOrEmpty($aid) -and $ct -ne "ControlType.Edit") { continue }
+          if ($nm.Length -gt 300) { $nm = $nm.Substring(0, 300) }
+          [void]$items.Add([pscustomobject]@{
+            ref_id = "u$idx"
+            automation_id = $aid
+            control_type = $ct
+            name = $nm
+            bounds = @([int]$rect.Left, [int]$rect.Top, [int]$rect.Right, [int]$rect.Bottom)
+          })
+          $idx++
+        }
+        $wrect = $el.Current.BoundingRectangle
+        if (-not $wrect.IsEmpty -and $wrect.Width -gt 0 -and $wrect.Height -gt 0) {
+          $bmp = New-Object System.Drawing.Bitmap([int]$wrect.Width, [int]$wrect.Height)
+          $g = [System.Drawing.Graphics]::FromImage($bmp)
+          $g.CopyFromScreen([int]$wrect.Left, [int]$wrect.Top, 0, 0, $bmp.Size)
+          $g.Dispose()
+          if ($bmp.Width -gt 1920) {
+            $newW = 1920
+            $newH = [int][Math]::Round($bmp.Height * (1920.0 / $bmp.Width))
+            $scaled = New-Object System.Drawing.Bitmap($newW, $newH)
+            $sg = [System.Drawing.Graphics]::FromImage($scaled)
+            $sg.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::Bilinear
+            $sg.DrawImage($bmp, 0, 0, $newW, $newH)
+            $sg.Dispose()
+            $scaled.Save($shot, [System.Drawing.Imaging.ImageFormat]::Png)
+            $scaled.Dispose()
+          } else {
+            $bmp.Save($shot, [System.Drawing.Imaging.ImageFormat]::Png)
+          }
+          $bmp.Dispose()
+        } else {
+          [System.IO.File]::WriteAllBytes($shot, [byte[]]@())
+        }
+        Write-JsonLine @{ ok = $true; elements = @($items) }
+      }
+      "focus_window" {
+        $hwndPtr = [IntPtr]::new([int64]$req.hwnd)
+        Focus-Hwnd $hwndPtr
+        Start-Sleep -Milliseconds 300
+        Write-JsonLine @{ ok = $true }
+      }
+      "launch_app" {
+        $app = [string]$req.app_name
+        $base = [System.IO.Path]::GetFileNameWithoutExtension($app)
+        $baseLower = $base.ToLowerInvariant()
+        if ($baseLower -eq "ms-teams" -or $baseLower -eq "teams") {
+          Start-Process "msteams:"
+        } else {
+          $proc = Get-Process -Name $base -ErrorAction SilentlyContinue | Where-Object { $_.MainModule -and $_.MainModule.FileName } | Select-Object -First 1
+          if ($proc) { Start-Process $proc.MainModule.FileName } else { Start-Process $app }
+        }
+        Start-Sleep -Milliseconds 800
+        Write-JsonLine @{ ok = $true }
+      }
+      "click_point" {
+        $hwndPtr = [IntPtr]::new([int64]$req.hwnd)
+        if ($hwndPtr -ne [IntPtr]::Zero) { [void][WcxNative]::SetForegroundWindow($hwndPtr) }
+        $x = [int]$req.x
+        $y = [int]$req.y
+        [void][WcxNative]::SetCursorPos($x, $y)
+        [WcxNative]::mouse_event(0x0002, 0, 0, 0, [UIntPtr]::Zero)
+        [WcxNative]::mouse_event(0x0004, 0, 0, 0, [UIntPtr]::Zero)
+        if ($req.double -eq $true) {
+          [WcxNative]::mouse_event(0x0002, 0, 0, 0, [UIntPtr]::Zero)
+          [WcxNative]::mouse_event(0x0004, 0, 0, 0, [UIntPtr]::Zero)
+        }
+        Start-Sleep -Milliseconds 150
+        Write-JsonLine @{ ok = $true }
+      }
+      "scroll" {
+        [WcxNative]::mouse_event(0x0800, 0, 0, [int]$req.delta_y, [UIntPtr]::Zero)
+        Start-Sleep -Milliseconds 150
+        Write-JsonLine @{ ok = $true }
+      }
+      "hotkey" {
+        $hwndPtr = [IntPtr]::new([int64]$req.hwnd)
+        if ($hwndPtr -ne [IntPtr]::Zero) { [void][WcxNative]::SetForegroundWindow($hwndPtr) }
+        [System.Windows.Forms.SendKeys]::SendWait([string]$req.keys)
+        Start-Sleep -Milliseconds 150
+        Write-JsonLine @{ ok = $true }
+      }
+      "type_text" {
+        $hwndPtr = [IntPtr]::new([int64]$req.hwnd)
+        if ($hwndPtr -ne [IntPtr]::Zero) { [void][WcxNative]::SetForegroundWindow($hwndPtr) }
+        Start-Sleep -Milliseconds 60
+        $txt = [string]$req.text
+        if (-not [string]::IsNullOrEmpty($txt)) {
+          [System.Windows.Forms.Clipboard]::SetText($txt)
+          Start-Sleep -Milliseconds 50
+          [System.Windows.Forms.SendKeys]::SendWait("^v")
+        }
+        if ($req.press_enter -eq $true) {
+          Start-Sleep -Milliseconds 100
+          [System.Windows.Forms.SendKeys]::SendWait("{ENTER}")
+        }
+        Start-Sleep -Milliseconds 200
+        Write-JsonLine @{ ok = $true }
+      }
+      "invoke_ref" {
+        $hwndPtr = [IntPtr]::new([int64]$req.hwnd)
+        $target = Find-TargetRef $hwndPtr ([string]$req.ref_id)
+        if ($null -eq $target) { throw "UIA element ref not found" }
+        $pat = $null
+        if ($target.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$pat)) {
+          $pat.Invoke()
+        } elseif ($target.TryGetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern, [ref]$pat)) {
+          $pat.Select()
+        } else {
+          $r = $target.Current.BoundingRectangle
+          if ($r.IsEmpty -or $r.Width -le 0 -or $r.Height -le 0) { throw "UIA element has empty bounds" }
+          $cx = [int]($r.Left + ($r.Width / 2))
+          $cy = [int]($r.Top + ($r.Height / 2))
+          [void][WcxNative]::SetCursorPos($cx, $cy)
+          [WcxNative]::mouse_event(0x0002, 0, 0, 0, [UIntPtr]::Zero)
+          [WcxNative]::mouse_event(0x0004, 0, 0, 0, [UIntPtr]::Zero)
+        }
+        Start-Sleep -Milliseconds 150
+        Write-JsonLine @{ ok = $true }
+      }
+      "set_text_ref" {
+        $hwndPtr = [IntPtr]::new([int64]$req.hwnd)
+        $target = Find-TargetRef $hwndPtr ([string]$req.ref_id)
+        if ($null -eq $target) { throw "UIA element ref not found" }
+        [void][WcxNative]::SetForegroundWindow($hwndPtr)
+        try { $target.SetFocus() } catch {}
+        $r = $target.Current.BoundingRectangle
+        if (-not $r.IsEmpty -and $r.Width -gt 0 -and $r.Height -gt 0) {
+          $cx = [int]($r.Left + ($r.Width / 2))
+          $cy = [int]($r.Top + ($r.Height / 2))
+          [void][WcxNative]::SetCursorPos($cx, $cy)
+          [WcxNative]::mouse_event(0x0002, 0, 0, 0, [UIntPtr]::Zero)
+          [WcxNative]::mouse_event(0x0004, 0, 0, 0, [UIntPtr]::Zero)
+        }
+        Start-Sleep -Milliseconds 100
+        $txt = [string]$req.text
+        if (-not [string]::IsNullOrEmpty($txt)) {
+          [System.Windows.Forms.Clipboard]::SetText($txt)
+          Start-Sleep -Milliseconds 50
+          [System.Windows.Forms.SendKeys]::SendWait("^v")
+        }
+        if ($req.press_enter -eq $true) {
+          Start-Sleep -Milliseconds 100
+          [System.Windows.Forms.SendKeys]::SendWait("{ENTER}")
+        }
+        Start-Sleep -Milliseconds 200
+        Write-JsonLine @{ ok = $true }
+      }
+      default {
+        Write-JsonLine @{ ok = $false; error = "unsupported UIA op: $op" }
+      }
+    }
+  } catch {
+    Write-JsonLine @{ ok = $false; error = [string]$_.Exception.Message }
+  }
+}
+"#;
+
+#[cfg(windows)]
+struct PersistentUiaWorker {
+    child: std::process::Child,
+    stdin: std::process::ChildStdin,
+    stdout: std::io::BufReader<std::process::ChildStdout>,
+}
+
+#[cfg(windows)]
+impl Drop for PersistentUiaWorker {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[cfg(windows)]
+impl PersistentUiaWorker {
+    fn spawn() -> Result<Self, String> {
+        use std::io::{BufRead, BufReader};
+        use std::process::{Command, Stdio};
+
+        let mut child = Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-Command",
+                UIA_PERSISTENT_WORKER_PS,
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("failed to spawn persistent UIA worker: {e}"))?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| "persistent UIA worker missing stdin".to_string())?;
+        let stdout_raw = child
+            .stdout
+            .take()
+            .ok_or_else(|| "persistent UIA worker missing stdout".to_string())?;
+        let mut stdout = BufReader::new(stdout_raw);
+        let mut ready_line = String::new();
+        loop {
+            ready_line.clear();
+            let n = stdout
+                .read_line(&mut ready_line)
+                .map_err(|e| format!("failed reading UIA worker ready line: {e}"))?;
+            if n == 0 {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("persistent UIA worker exited before ready".to_string());
+            }
+            let trimmed = ready_line.trim();
+            if trimmed.starts_with('{') {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) {
+                    if v.get("ready").and_then(serde_json::Value::as_bool) == Some(true) {
+                        return Ok(Self {
+                            child,
+                            stdin,
+                            stdout,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    fn send(&mut self, payload: &serde_json::Value) -> Result<serde_json::Value, String> {
+        use std::io::{BufRead, Write};
+        let mut line = serde_json::to_string(payload)
+            .map_err(|e| format!("failed to encode UIA worker request: {e}"))?;
+        line.push('\n');
+        self.stdin
+            .write_all(line.as_bytes())
+            .map_err(|e| format!("UIA worker stdin write failed: {e}"))?;
+        self.stdin
+            .flush()
+            .map_err(|e| format!("UIA worker stdin flush failed: {e}"))?;
+        let mut resp_line = String::new();
+        loop {
+            resp_line.clear();
+            let n = self
+                .stdout
+                .read_line(&mut resp_line)
+                .map_err(|e| format!("UIA worker stdout read failed: {e}"))?;
+            if n == 0 {
+                return Err("UIA worker exited unexpectedly (EOF)".to_string());
+            }
+            let trimmed = resp_line.trim();
+            if trimmed.starts_with('{') {
+                return serde_json::from_str::<serde_json::Value>(trimmed)
+                    .map_err(|e| format!("invalid UIA worker JSON response: {e}"));
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+async fn send_uia_worker_request(
+    payload: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    use std::sync::{Mutex, OnceLock};
+
+    static WORKER: OnceLock<Mutex<Option<PersistentUiaWorker>>> = OnceLock::new();
+    tokio::task::spawn_blocking(move || {
+        let cell = WORKER.get_or_init(|| Mutex::new(None));
+        let mut guard = cell
+            .lock()
+            .map_err(|_| "UIA worker mutex poisoned".to_string())?;
+        for attempt in 0..2 {
+            if guard.is_none() {
+                *guard = Some(PersistentUiaWorker::spawn()?);
+            }
+            let worker = guard.as_mut().expect("spawned worker");
+            match worker.send(&payload) {
+                Ok(val) => {
+                    if val.get("ok").and_then(serde_json::Value::as_bool) == Some(true) {
+                        return Ok(val);
+                    }
+                    let msg = val
+                        .get("error")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("unknown UIA worker error");
+                    return Err(msg.to_string());
+                }
+                Err(io_err) => {
+                    *guard = None;
+                    if attempt == 1 {
+                        return Err(io_err);
+                    }
+                }
+            }
+        }
+        Err("UIA worker retry exhausted".to_string())
+    })
+    .await
+    .map_err(|e| format!("UIA worker task panicked: {e}"))?
+}
+
+/// Concrete Windows UIA + screenshot adapter backed by a persistent warm
+/// PowerShell worker (avoids repeated PowerShell/C# JIT cold-starts).
 pub struct WindowsComputerController {
     #[cfg_attr(not(windows), allow(dead_code))]
     policy: ComputerPolicy,
@@ -1177,235 +1630,13 @@ impl WindowsComputerController {
 
     #[cfg(windows)]
     async fn focus_hwnd_and_observe(&self, hwnd: u64) -> Result<DesktopObservation, String> {
-        let script = r#"
-Add-Type @"
-using System;
-using System.Runtime.InteropServices;
-public static class WcxFocus {
-  [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hWnd);
-  [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
-  [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
-  [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);
-  [DllImport("user32.dll")] public static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
-  [DllImport("user32.dll")] public static extern bool BringWindowToTop(IntPtr hWnd);
-  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
-}
-"@
-$hwnd = [IntPtr]::new([int64]$env:_WCX_UIA_HWND)
-$cmd = if ([WcxFocus]::IsIconic($hwnd)) { 9 } else { 5 }
-[void][WcxFocus]::ShowWindow($hwnd, $cmd)
-$fg = [WcxFocus]::GetForegroundWindow()
-$fgPid = [uint32]0
-$tgtPid = [uint32]0
-$fgTid = [WcxFocus]::GetWindowThreadProcessId($fg, [ref]$fgPid)
-$tgtTid = [WcxFocus]::GetWindowThreadProcessId($hwnd, [ref]$tgtPid)
-if ($fgTid -ne 0 -and $tgtTid -ne 0 -and $fgTid -ne $tgtTid) {
-  [void][WcxFocus]::AttachThreadInput($fgTid, $tgtTid, $true)
-  [void][WcxFocus]::BringWindowToTop($hwnd)
-  [void][WcxFocus]::SetForegroundWindow($hwnd)
-  [void][WcxFocus]::AttachThreadInput($fgTid, $tgtTid, $false)
-} else {
-  [void][WcxFocus]::BringWindowToTop($hwnd)
-  [void][WcxFocus]::SetForegroundWindow($hwnd)
-}
-Start-Sleep -Milliseconds 350
-"#;
-        let out = tokio::process::Command::new("powershell.exe")
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-Command",
-                script,
-            ])
-            .env("_WCX_UIA_HWND", hwnd.to_string())
-            .output()
-            .await
-            .map_err(|err| format!("failed to run focus_window bridge: {err}"))?;
-        if !out.status.success() {
-            return Err(format!(
-                "UIA action 'focus_window' failed: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            ));
-        }
+        send_uia_worker_request(serde_json::json!({
+            "op": "focus_window",
+            "hwnd": hwnd,
+        }))
+        .await?;
         self.observe(Some(hwnd)).await
     }
-
-#[cfg(windows)]
-const UIA_DPI_AWARE_PS: &str = r#"
-Add-Type @"
-using System;
-using System.Runtime.InteropServices;
-public static class WcxDpi {
-  [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr value);
-  [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
-}
-"@
-try {
-  if (-not [WcxDpi]::SetProcessDpiAwarenessContext([IntPtr](-4))) { [void][WcxDpi]::SetProcessDPIAware() }
-} catch {
-  try { [void][WcxDpi]::SetProcessDPIAware() } catch {}
-}
-"#;
-
-#[cfg(windows)]
-const UIA_FILTER_HEADER_PS: &str = r#"
-$maxScan = [Math]::Min($found.Count, 2500)
-$skipTypes = @("ControlType.Pane","ControlType.Group","ControlType.Custom","ControlType.Document","ControlType.Image","ControlType.Separator","ControlType.ScrollBar","ControlType.Header","ControlType.HeaderItem","ControlType.Window")
-"#;
-
-#[cfg(windows)]
-const UIA_FILTER_CHECK_PS: &str = r#"
-  $rect = $c.Current.BoundingRectangle
-  if ($rect.IsEmpty -or $rect.Width -le 0 -or $rect.Height -le 0) { continue }
-  $ct = [string]$c.Current.ControlType.ProgrammaticName
-  $nm = ([string]$c.Current.Name).Trim()
-  $aid = ([string]$c.Current.AutomationId).Trim()
-  if ([string]::IsNullOrEmpty($nm) -and ($skipTypes -contains $ct)) { continue }
-  if ([string]::IsNullOrEmpty($nm) -and [string]::IsNullOrEmpty($aid) -and $ct -ne "ControlType.Edit") { continue }
-"#;
-
-#[cfg(windows)]
-const UIA_OBSERVE_SCRIPT_BODY: &str = r#"
-__DPI__
-Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, System.Drawing, System.Windows.Forms
-$hwnd = [IntPtr]::new([int64]$env:_WCX_UIA_HWND)
-$shot = $env:_WCX_UIA_SHOT
-$el = [System.Windows.Automation.AutomationElement]::FromHandle($hwnd)
-$cond = [System.Windows.Automation.Condition]::TrueCondition
-$found = $el.FindAll([System.Windows.Automation.TreeScope]::Descendants, $cond)
-$items = @()
-$idx = 1
-__HEADER__
-for ($i = 0; $i -lt $maxScan -and $idx -le 400; $i++) {
-  $c = $found.Item($i)
-__CHECK__
-  if ($nm.Length -gt 300) { $nm = $nm.Substring(0, 300) }
-  $items += [pscustomobject]@{
-    ref_id = "u$idx"
-    automation_id = $aid
-    control_type = $ct
-    name = $nm
-    bounds = @([int]$rect.Left, [int]$rect.Top, [int]$rect.Right, [int]$rect.Bottom)
-  }
-  $idx++
-}
-$wrect = $el.Current.BoundingRectangle
-if (-not $wrect.IsEmpty -and $wrect.Width -gt 0 -and $wrect.Height -gt 0) {
-  $bmp = New-Object System.Drawing.Bitmap([int]$wrect.Width, [int]$wrect.Height)
-  $g = [System.Drawing.Graphics]::FromImage($bmp)
-  $g.CopyFromScreen([int]$wrect.Left, [int]$wrect.Top, 0, 0, $bmp.Size)
-  $bmp.Save($shot, [System.Drawing.Imaging.ImageFormat]::Png)
-  $g.Dispose(); $bmp.Dispose()
-} else {
-  [System.IO.File]::WriteAllBytes($shot, [byte[]]@())
-}
-$items | ConvertTo-Json -Compress -Depth 3
-"#;
-
-#[cfg(windows)]
-const UIA_ACTION_SCRIPT_BODY: &str = r#"
-__DPI__
-Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, System.Windows.Forms
-Add-Type @"
-using System;
-using System.Runtime.InteropServices;
-public static class WcxInput {
-  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
-  [DllImport("user32.dll")] public static extern bool SetCursorPos(int X, int Y);
-  [DllImport("user32.dll")] public static extern void mouse_event(uint dwFlags, int dx, int dy, int dwData, UIntPtr dwExtraInfo);
-}
-"@
-$mode = $env:_WCX_UIA_MODE
-$hwnd = [IntPtr]::new([int64]$env:_WCX_UIA_HWND)
-switch ($mode) {
-  "focus_window" { [void][WcxInput]::SetForegroundWindow($hwnd) }
-  "click_point" {
-    $x = [int]$env:_WCX_UIA_X
-    $y = [int]$env:_WCX_UIA_Y
-    [void][WcxInput]::SetCursorPos($x, $y)
-    [WcxInput]::mouse_event(0x0002, 0, 0, 0, [UIntPtr]::Zero)
-    [WcxInput]::mouse_event(0x0004, 0, 0, 0, [UIntPtr]::Zero)
-    if ($env:_WCX_UIA_DOUBLE -eq "true") {
-      [WcxInput]::mouse_event(0x0002, 0, 0, 0, [UIntPtr]::Zero)
-      [WcxInput]::mouse_event(0x0004, 0, 0, 0, [UIntPtr]::Zero)
-    }
-  }
-  "scroll" {
-    [WcxInput]::mouse_event(0x0800, 0, 0, [int]$env:_WCX_UIA_DELTA_Y, [UIntPtr]::Zero)
-  }
-  "hotkey" {
-    [System.Windows.Forms.SendKeys]::SendWait($env:_WCX_UIA_KEYS)
-  }
-  "type_text" {
-    [void][WcxInput]::SetForegroundWindow($hwnd)
-    Start-Sleep -Milliseconds 100
-    if (-not [string]::IsNullOrEmpty($env:_WCX_UIA_TEXT)) {
-      [System.Windows.Forms.Clipboard]::SetText($env:_WCX_UIA_TEXT)
-      Start-Sleep -Milliseconds 80
-      [System.Windows.Forms.SendKeys]::SendWait("^v")
-    }
-    if ($env:_WCX_UIA_ENTER -eq "true") {
-      Start-Sleep -Milliseconds 120
-      [System.Windows.Forms.SendKeys]::SendWait("{ENTER}")
-    }
-    Start-Sleep -Milliseconds 250
-  }
-  default {
-    $el = [System.Windows.Automation.AutomationElement]::FromHandle($hwnd)
-    $found = $el.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
-    $idx = 1
-    $target = $null
-__HEADER__
-    for ($i = 0; $i -lt $maxScan -and $idx -le 400; $i++) {
-      $c = $found.Item($i)
-__CHECK__
-      if ("u$idx" -eq $env:_WCX_UIA_REF_ID) { $target = $c; break }
-      $idx++
-    }
-    if ($null -eq $target) { throw "UIA element ref not found" }
-    if ($mode -eq "invoke_ref") {
-      $pat = $null
-      if ($target.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$pat)) {
-        $pat.Invoke()
-      } elseif ($target.TryGetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern, [ref]$pat)) {
-        $pat.Select()
-      } else {
-        $r = $target.Current.BoundingRectangle
-        if ($r.IsEmpty -or $r.Width -le 0 -or $r.Height -le 0) { throw "UIA element has empty bounds" }
-        $cx = [int]($r.Left + ($r.Width / 2))
-        $cy = [int]($r.Top + ($r.Height / 2))
-        [void][WcxInput]::SetCursorPos($cx, $cy)
-        [WcxInput]::mouse_event(0x0002, 0, 0, 0, [UIntPtr]::Zero)
-        [WcxInput]::mouse_event(0x0004, 0, 0, 0, [UIntPtr]::Zero)
-      }
-    } elseif ($mode -eq "set_text_ref") {
-      [void][WcxInput]::SetForegroundWindow($hwnd)
-      try { $target.SetFocus() } catch {}
-      $r = $target.Current.BoundingRectangle
-      if (-not $r.IsEmpty -and $r.Width -gt 0 -and $r.Height -gt 0) {
-        $cx = [int]($r.Left + ($r.Width / 2))
-        $cy = [int]($r.Top + ($r.Height / 2))
-        [void][WcxInput]::SetCursorPos($cx, $cy)
-        [WcxInput]::mouse_event(0x0002, 0, 0, 0, [UIntPtr]::Zero)
-        [WcxInput]::mouse_event(0x0004, 0, 0, 0, [UIntPtr]::Zero)
-      }
-      Start-Sleep -Milliseconds 150
-      if (-not [string]::IsNullOrEmpty($env:_WCX_UIA_TEXT)) {
-        [System.Windows.Forms.Clipboard]::SetText($env:_WCX_UIA_TEXT)
-        Start-Sleep -Milliseconds 80
-        [System.Windows.Forms.SendKeys]::SendWait("^v")
-      }
-      if ($env:_WCX_UIA_ENTER -eq "true") {
-        Start-Sleep -Milliseconds 120
-        [System.Windows.Forms.SendKeys]::SendWait("{ENTER}")
-      }
-      Start-Sleep -Milliseconds 250
-    }
-  }
-}
-"#;
 
     #[cfg(windows)]
     async fn capture_uia_and_screenshot(
@@ -1417,40 +1648,22 @@ __CHECK__
         let _ = std::fs::create_dir_all(&self.policy.evidence_dir);
         let obs_id = next_observation_id();
         let shot_path = self.policy.evidence_dir.join(format!("{obs_id}.png"));
-        let script = Self::UIA_OBSERVE_SCRIPT_BODY
-            .replace("__DPI__", Self::UIA_DPI_AWARE_PS)
-            .replace("__HEADER__", Self::UIA_FILTER_HEADER_PS)
-            .replace("__CHECK__", Self::UIA_FILTER_CHECK_PS);
-        let out = tokio::process::Command::new("powershell.exe")
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-Command",
-                &script,
-            ])
-            .env("_WCX_UIA_HWND", hwnd.to_string())
-            .env("_WCX_UIA_SHOT", shot_path.display().to_string())
-            .output()
-            .await
-            .map_err(|err| format!("failed to run UIA observe bridge: {err}"))?;
-        if !out.status.success() {
-            return Err(format!(
-                "UIA observe bridge failed: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            ));
-        }
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        let trimmed = stdout.trim();
-        let elements: Vec<UiaElementRef> = if trimmed.is_empty() {
-            Vec::new()
-        } else if trimmed.starts_with('[') {
-            serde_json::from_str(trimmed).unwrap_or_default()
-        } else {
-            serde_json::from_str::<UiaElementRef>(trimmed)
-                .map(|e| vec![e])
-                .unwrap_or_default()
+        let resp = send_uia_worker_request(serde_json::json!({
+            "op": "observe",
+            "hwnd": hwnd,
+            "shot": shot_path.display().to_string(),
+        }))
+        .await?;
+        let elements: Vec<UiaElementRef> = match resp.get("elements") {
+            Some(serde_json::Value::Array(arr)) => {
+                serde_json::from_value(serde_json::Value::Array(arr.clone())).unwrap_or_default()
+            }
+            Some(obj @ serde_json::Value::Object(_)) => {
+                serde_json::from_value::<UiaElementRef>(obj.clone())
+                    .map(|e| vec![e])
+                    .unwrap_or_default()
+            }
+            _ => Vec::new(),
         };
         let uia_tree_digest =
             compute_uia_tree_digest(hwnd, &process_name, &window_title, &elements);
@@ -1475,6 +1688,17 @@ __CHECK__
 
 #[async_trait(?Send)]
 impl ComputerController for WindowsComputerController {
+    fn quick_foreground_check(&self) -> Option<(u64, String, String)> {
+        #[cfg(windows)]
+        {
+            self.foreground_window_info().ok()
+        }
+        #[cfg(not(windows))]
+        {
+            None
+        }
+    }
+
     fn list_windows(&self) -> Result<Vec<DesktopWindowSummary>, String> {
         #[cfg(windows)]
         {
@@ -1561,88 +1785,52 @@ impl ComputerController for WindowsComputerController {
                         return self.focus_hwnd_and_observe(matched.hwnd).await;
                     }
                 }
-                let script = r#"
-$app = $env:_WCX_APP_NAME
-$base = [System.IO.Path]::GetFileNameWithoutExtension($app)
-$baseLower = $base.ToLowerInvariant()
-if ($baseLower -eq "ms-teams" -or $baseLower -eq "teams") {
-  Start-Process "msteams:"
-} else {
-  $proc = Get-Process -Name $base -ErrorAction SilentlyContinue | Where-Object { $_.MainModule -and $_.MainModule.FileName } | Select-Object -First 1
-  if ($proc) {
-    Start-Process $proc.MainModule.FileName
-  } else {
-    Start-Process $app
-  }
-}
-Start-Sleep -Milliseconds 800
-"#;
-                let out = tokio::process::Command::new("powershell.exe")
-                    .args([
-                        "-NoProfile",
-                        "-NonInteractive",
-                        "-ExecutionPolicy",
-                        "Bypass",
-                        "-Command",
-                        script,
-                    ])
-                    .env("_WCX_APP_NAME", app_name)
-                    .output()
-                    .await
-                    .map_err(|err| format!("failed to run launch_app bridge: {err}"))?;
-                if !out.status.success() {
-                    return Err(format!(
-                        "UIA action 'launch_app' failed: {}",
-                        String::from_utf8_lossy(&out.stderr).trim()
-                    ));
-                }
+                send_uia_worker_request(serde_json::json!({
+                    "op": "launch_app",
+                    "app_name": app_name,
+                }))
+                .await?;
                 let target_hwnd = self
                     .list_windows()
                     .ok()
                     .and_then(|wins| find_matching_window(&wins, Some(app_name), None).map(|w| w.hwnd));
                 return self.observe(target_hwnd).await;
             }
-            let mode = action.kind_name();
-            let mut cmd = tokio::process::Command::new("powershell.exe");
-            let script = Self::UIA_ACTION_SCRIPT_BODY
-                .replace("__DPI__", Self::UIA_DPI_AWARE_PS)
-                .replace("__HEADER__", Self::UIA_FILTER_HEADER_PS)
-                .replace("__CHECK__", Self::UIA_FILTER_CHECK_PS);
-            cmd.args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-Command",
-                &script,
-            ])
-            .env("_WCX_UIA_MODE", mode)
-            .env("_WCX_UIA_HWND", action.expected_hwnd().unwrap_or(0).to_string());
-            match &action {
-                DesktopAction::InvokeRef { ref_id, .. } => {
-                    cmd.env("_WCX_UIA_REF_ID", ref_id);
-                }
+
+            let target_hwnd = action.expected_hwnd().unwrap_or(0);
+            let payload = match &action {
+                DesktopAction::InvokeRef { ref_id, .. } => serde_json::json!({
+                    "op": "invoke_ref",
+                    "hwnd": target_hwnd,
+                    "ref_id": ref_id,
+                }),
                 DesktopAction::SetTextRef {
                     ref_id,
                     text,
                     press_enter,
                     ..
-                } => {
-                    cmd.env("_WCX_UIA_REF_ID", ref_id)
-                        .env("_WCX_UIA_TEXT", text)
-                        .env("_WCX_UIA_ENTER", if *press_enter { "true" } else { "false" });
-                }
+                } => serde_json::json!({
+                    "op": "set_text_ref",
+                    "hwnd": target_hwnd,
+                    "ref_id": ref_id,
+                    "text": text,
+                    "press_enter": press_enter,
+                }),
                 DesktopAction::TypeText {
                     text, press_enter, ..
-                } => {
-                    cmd.env("_WCX_UIA_TEXT", text)
-                        .env("_WCX_UIA_ENTER", if *press_enter { "true" } else { "false" });
-                }
-                DesktopAction::ClickPoint { x, y, double, .. } => {
-                    cmd.env("_WCX_UIA_X", x.to_string())
-                        .env("_WCX_UIA_Y", y.to_string())
-                        .env("_WCX_UIA_DOUBLE", if *double { "true" } else { "false" });
-                }
+                } => serde_json::json!({
+                    "op": "type_text",
+                    "hwnd": target_hwnd,
+                    "text": text,
+                    "press_enter": press_enter,
+                }),
+                DesktopAction::ClickPoint { x, y, double, .. } => serde_json::json!({
+                    "op": "click_point",
+                    "hwnd": target_hwnd,
+                    "x": x,
+                    "y": y,
+                    "double": double,
+                }),
                 DesktopAction::Hotkey { keys, .. } => {
                     let send_keys = keys
                         .iter()
@@ -1659,23 +1847,22 @@ Start-Sleep -Milliseconds 800
                             }
                         })
                         .collect::<String>();
-                    cmd.env("_WCX_UIA_KEYS", send_keys);
+                    serde_json::json!({
+                        "op": "hotkey",
+                        "hwnd": target_hwnd,
+                        "keys": send_keys,
+                    })
                 }
-                DesktopAction::Scroll { delta_y, .. } => {
-                    cmd.env("_WCX_UIA_DELTA_Y", delta_y.to_string());
+                DesktopAction::Scroll { delta_y, .. } => serde_json::json!({
+                    "op": "scroll",
+                    "hwnd": target_hwnd,
+                    "delta_y": delta_y,
+                }),
+                DesktopAction::FocusWindow { .. } | DesktopAction::LaunchApp { .. } => {
+                    unreachable!("handled above")
                 }
-                DesktopAction::FocusWindow { .. } | DesktopAction::LaunchApp { .. } => {}
-            }
-            let out = cmd
-                .output()
-                .await
-                .map_err(|err| format!("failed to run UIA action bridge: {err}"))?;
-            if !out.status.success() {
-                return Err(format!(
-                    "UIA action '{mode}' failed: {}",
-                    String::from_utf8_lossy(&out.stderr).trim()
-                ));
-            }
+            };
+            send_uia_worker_request(payload).await?;
             self.observe(action.expected_hwnd()).await
         }
         #[cfg(not(windows))]
