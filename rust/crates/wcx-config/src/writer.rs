@@ -172,7 +172,7 @@ fn apply_structured_section_updates(
     extra_tables: &mut toml::Table,
     updates: &HashMap<&str, &str>,
 ) {
-    let ensure_table = |tables: &mut toml::Table, section: &str| -> &mut toml::Table {
+    fn ensure_table<'a>(tables: &'a mut toml::Table, section: &str) -> &'a mut toml::Table {
         let entry = tables
             .entry(section.to_string())
             .or_insert_with(|| toml::Value::Table(toml::Table::new()));
@@ -180,7 +180,7 @@ fn apply_structured_section_updates(
             *entry = toml::Value::Table(toml::Table::new());
         }
         entry.as_table_mut().expect("ensured TOML table")
-    };
+    }
 
     for (key, raw_val) in updates {
         let Some((section, field)) = key.split_once('.') else {
