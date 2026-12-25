@@ -442,3 +442,66 @@ fn uia_filter_skips_empty_layout_containers_and_keeps_content() {
     assert!(is_meaningful_uia_element("ControlType.Edit", "", "", b));
     assert!(is_meaningful_uia_element("ControlType.Button", "", "send-btn", b));
 }
+
+#[tokio::test]
+async fn benign_screen_hash_change_does_not_drift_and_type_text_rejects_secrets() {
+    let tmp = tempfile::tempdir().unwrap();
+    let snap = Rc::new(Cell::new(InputActivitySnapshot {
+        last_input_tick: 100,
+        idle_ms: 10_000,
+    }));
+    let obs1 = make_desktop_obs("d1", 42, "ms-teams.exe", "Teams", "h1", sample_uia());
+    let obs_blink = make_desktop_obs("d2", 42, "ms-teams.exe", "Teams", "h-blink", sample_uia());
+    let guard = GuardedComputerController::new(
+        FakeDesktop::new(obs1),
+        FakeMonitor { snap },
+        policy(tmp.path(), false, 5_000),
+    );
+    guard.observe_guarded(None).await.unwrap();
+    guard.inner.push_observe(obs_blink);
+
+    let err = guard
+        .execute_guarded(
+            DesktopAction::TypeText {
+                expected_observation_id: "d1".into(),
+                expected_hwnd: 42,
+                text: "password=supersecret".into(),
+                press_enter: false,
+            },
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ComputerGuardError::SecretRejected { .. }));
+
+    let outcome = guard
+        .execute_guarded(
+            DesktopAction::TypeText {
+                expected_observation_id: "d1".into(),
+                expected_hwnd: 42,
+                text: "老登起飞".into(),
+                press_enter: true,
+            },
+            None,
+        )
+        .await
+        .expect("cursor-blink screen_hash diff should not reject type_text");
+    assert!(outcome.evidence.screen_changed);
+
+    // Window switch still triggers DesktopDrift.
+    let switched = make_desktop_obs("d3", 99, "ms-teams.exe", "Other", "h3", sample_uia());
+    guard.inner.push_observe(switched);
+    let err_drift = guard
+        .execute_guarded(
+            DesktopAction::TypeText {
+                expected_observation_id: outcome.observation.observation_id,
+                expected_hwnd: 42,
+                text: "你好".into(),
+                press_enter: false,
+            },
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err_drift, ComputerGuardError::DesktopDrift { .. }));
+}

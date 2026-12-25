@@ -87,6 +87,12 @@ pub enum DesktopAction {
         ref_id: String,
         text: String,
     },
+    TypeText {
+        expected_observation_id: String,
+        expected_hwnd: u64,
+        text: String,
+        press_enter: bool,
+    },
     ClickPoint {
         expected_observation_id: String,
         expected_hwnd: u64,
@@ -118,6 +124,10 @@ impl DesktopAction {
                 expected_observation_id,
                 ..
             }
+            | Self::TypeText {
+                expected_observation_id,
+                ..
+            }
             | Self::ClickPoint {
                 expected_observation_id,
                 ..
@@ -139,6 +149,7 @@ impl DesktopAction {
             Self::LaunchApp { .. } => None,
             Self::InvokeRef { expected_hwnd, .. }
             | Self::SetTextRef { expected_hwnd, .. }
+            | Self::TypeText { expected_hwnd, .. }
             | Self::ClickPoint { expected_hwnd, .. }
             | Self::Hotkey { expected_hwnd, .. }
             | Self::Scroll { expected_hwnd, .. } => Some(*expected_hwnd),
@@ -151,6 +162,7 @@ impl DesktopAction {
             Self::LaunchApp { .. } => "launch_app",
             Self::InvokeRef { .. } => "invoke_ref",
             Self::SetTextRef { .. } => "set_text_ref",
+            Self::TypeText { .. } => "type_text",
             Self::ClickPoint { .. } => "click_point",
             Self::Hotkey { .. } => "hotkey",
             Self::Scroll { .. } => "scroll",
@@ -822,7 +834,7 @@ impl<C: ComputerController, M: PhysicalInputMonitor> GuardedComputerController<C
 
         // 3. Static secret & hotkey guards.
         match &action {
-            DesktopAction::SetTextRef { text, .. } => {
+            DesktopAction::SetTextRef { text, .. } | DesktopAction::TypeText { text, .. } => {
                 if contains_sensitive_secret(text) {
                     return Err(ComputerGuardError::SecretRejected {
                         reason: "refused to type credential or secret onto desktop".to_string(),
@@ -946,19 +958,33 @@ impl<C: ComputerController, M: PhysicalInputMonitor> GuardedComputerController<C
                     reason,
                 })?;
 
-            let drifted = live.foreground_hwnd != expected_hwnd
-                || live.uia_tree_digest != expected_obs.uia_tree_digest
-                || live.screen_hash != expected_obs.screen_hash;
+            let ref_drifted = match &action {
+                DesktopAction::InvokeRef { ref_id, .. }
+                | DesktopAction::SetTextRef { ref_id, .. } => {
+                    if live.uia_tree_digest == expected_obs.uia_tree_digest {
+                        false
+                    } else {
+                        let exp_el = expected_obs.elements.iter().find(|e| e.ref_id == *ref_id);
+                        let live_el = live.elements.iter().find(|e| e.ref_id == *ref_id);
+                        match (exp_el, live_el) {
+                            (Some(e), Some(l)) => e.control_type != l.control_type || e.name != l.name,
+                            _ => true,
+                        }
+                    }
+                }
+                _ => false,
+            };
+            // Do not fail on benign cursor-blink / live-clock `screen_hash` diffs alone;
+            // `evidence.screen_changed` still reports visual change after execution.
+            let drifted = live.foreground_hwnd != expected_hwnd || ref_drifted;
             if drifted {
                 let reason = if live.foreground_hwnd != expected_hwnd {
                     format!(
                         "foreground window switched from hwnd={expected_hwnd} to hwnd={}",
                         live.foreground_hwnd
                     )
-                } else if live.uia_tree_digest != expected_obs.uia_tree_digest {
-                    "UIA control tree changed since observation".to_string()
                 } else {
-                    "screen hash changed since observation".to_string()
+                    "target UIA element changed since observation".to_string()
                 };
                 self.last_observation.replace(Some(live.clone()));
                 if approval.is_some() {
@@ -1275,6 +1301,15 @@ switch ($mode) {
   "hotkey" {
     [System.Windows.Forms.SendKeys]::SendWait($env:_WCX_UIA_KEYS)
   }
+  "type_text" {
+    Set-Clipboard -Value $env:_WCX_UIA_TEXT
+    Start-Sleep -Milliseconds 80
+    [System.Windows.Forms.SendKeys]::SendWait("^v")
+    if ($env:_WCX_UIA_ENTER -eq "true") {
+      Start-Sleep -Milliseconds 120
+      [System.Windows.Forms.SendKeys]::SendWait("{ENTER}")
+    }
+  }
   default {
     $el = [System.Windows.Automation.AutomationElement]::FromHandle($hwnd)
     $found = $el.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
@@ -1304,7 +1339,22 @@ __CHECK__
         [WcxInput]::mouse_event(0x0004, 0, 0, 0, [UIntPtr]::Zero)
       }
     } elseif ($mode -eq "set_text_ref") {
-      $target.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).SetValue($env:_WCX_UIA_TEXT)
+      $valPat = $null
+      if ($target.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$valPat)) {
+        $valPat.SetValue($env:_WCX_UIA_TEXT)
+      } else {
+        $r = $target.Current.BoundingRectangle
+        if ($r.IsEmpty -or $r.Width -le 0 -or $r.Height -le 0) { throw "UIA element has empty bounds" }
+        $cx = [int]($r.Left + ($r.Width / 2))
+        $cy = [int]($r.Top + ($r.Height / 2))
+        [void][WcxInput]::SetCursorPos($cx, $cy)
+        [WcxInput]::mouse_event(0x0002, 0, 0, 0, [UIntPtr]::Zero)
+        [WcxInput]::mouse_event(0x0004, 0, 0, 0, [UIntPtr]::Zero)
+        Start-Sleep -Milliseconds 120
+        Set-Clipboard -Value $env:_WCX_UIA_TEXT
+        Start-Sleep -Milliseconds 80
+        [System.Windows.Forms.SendKeys]::SendWait("^v")
+      }
     }
   }
 }
@@ -1525,6 +1575,12 @@ Start-Sleep -Milliseconds 800
                 }
                 DesktopAction::SetTextRef { ref_id, text, .. } => {
                     cmd.env("_WCX_UIA_REF_ID", ref_id).env("_WCX_UIA_TEXT", text);
+                }
+                DesktopAction::TypeText {
+                    text, press_enter, ..
+                } => {
+                    cmd.env("_WCX_UIA_TEXT", text)
+                        .env("_WCX_UIA_ENTER", if *press_enter { "true" } else { "false" });
                 }
                 DesktopAction::ClickPoint { x, y, double, .. } => {
                     cmd.env("_WCX_UIA_X", x.to_string())

@@ -156,6 +156,7 @@ impl AgentLoop {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tools::ToolContext;
     use async_trait::async_trait;
     use wcx_sandbox::{SandboxPolicy, WORKSPACE_WRITE};
 

@@ -123,10 +123,26 @@ fn compact_text_tail(lines: Vec<String>, max_chars: usize) -> String {
     kept.join("\n")
 }
 
+fn is_priority_input_control(short_type: &str, label: &str) -> bool {
+    if matches!(short_type, "Edit" | "ComboBox") {
+        return true;
+    }
+    if short_type == "Button" {
+        let lower = label.to_ascii_lowercase();
+        return label.contains("发送")
+            || label.contains("键入")
+            || label.contains("输入")
+            || label.contains("回复")
+            || lower.contains("send");
+    }
+    false
+}
+
 fn format_desktop_observation(obs: &DesktopObservation) -> Value {
     let mut seen_lines = std::collections::HashSet::new();
     let mut text_lines = Vec::new();
-    let mut compact_elements = Vec::new();
+    let mut priority_elements = Vec::new();
+    let mut other_elements = Vec::new();
 
     for el in &obs.elements {
         let short_type = el
@@ -137,19 +153,35 @@ fn format_desktop_observation(obs: &DesktopObservation) -> Value {
         if !label.is_empty() && seen_lines.insert(label.clone()) {
             text_lines.push(label.clone());
         }
-        if compact_elements.len() < MAX_COMPACT_ELEMENTS
-            && (is_interactive_control_type(short_type) || !el.automation_id.trim().is_empty())
-        {
+        if is_interactive_control_type(short_type) || !el.automation_id.trim().is_empty() {
             let short_label: String = label.chars().take(80).collect();
             let [l, t, r, b] = el.bounds;
-            if short_label.is_empty() {
-                compact_elements.push(format!("{} [{short_type}] ({l},{t},{r},{b})", el.ref_id));
+            let entry = if short_label.is_empty() {
+                format!("{} [{short_type}] ({l},{t},{r},{b})", el.ref_id)
             } else {
-                compact_elements.push(format!(
+                format!(
                     "{} [{short_type}] {short_label} ({l},{t},{r},{b})",
                     el.ref_id
-                ));
+                )
+            };
+            if is_priority_input_control(short_type, &label) {
+                if priority_elements.len() < MAX_COMPACT_ELEMENTS {
+                    priority_elements.push((el.ref_id.clone(), entry));
+                }
+            } else if other_elements.len() < MAX_COMPACT_ELEMENTS {
+                other_elements.push((el.ref_id.clone(), entry));
             }
+        }
+    }
+
+    let mut seen_refs = std::collections::HashSet::new();
+    let mut compact_elements = Vec::with_capacity(MAX_COMPACT_ELEMENTS);
+    for (ref_id, entry) in priority_elements.into_iter().chain(other_elements) {
+        if compact_elements.len() >= MAX_COMPACT_ELEMENTS {
+            break;
+        }
+        if seen_refs.insert(ref_id) {
+            compact_elements.push(entry);
         }
     }
 
@@ -315,7 +347,7 @@ impl Tool for ComputerActTool {
     }
 
     fn description(&self) -> &str {
-        "Perform one guarded desktop action (focus_window, launch_app, invoke_ref, set_text_ref, click_point, hotkey, scroll). Always bound to expected_observation_id and expected_hwnd for input actions. launch_app only permits apps listed in computer.allowed_processes. Immediately yields if the user moves the mouse or presses a key."
+        "Perform one guarded desktop action (focus_window, launch_app, invoke_ref, set_text_ref, type_text, click_point, hotkey, scroll). Always bound to expected_observation_id and expected_hwnd for input actions. set_text_ref auto-falls back to clipboard paste on Electron inputs. type_text pastes Unicode/Chinese text into the focused input and optionally presses Enter. launch_app only permits apps listed in computer.allowed_processes. Immediately yields if the user moves the mouse or presses a key."
     }
 
     fn parameters(&self) -> Value {
@@ -324,14 +356,15 @@ impl Tool for ComputerActTool {
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["focus_window", "launch_app", "invoke_ref", "set_text_ref", "click_point", "hotkey", "scroll"]
+                    "enum": ["focus_window", "launch_app", "invoke_ref", "set_text_ref", "type_text", "click_point", "hotkey", "scroll"]
                 },
                 "hwnd": { "type": "integer", "description": "Window handle for focus_window." },
                 "app_name": { "type": "string", "description": "Whitelisted process name for launch_app (e.g. 'ms-teams.exe')." },
                 "expected_observation_id": { "type": "string", "description": "Required observation_id from computer_observe." },
                 "expected_hwnd": { "type": "integer", "description": "Required foreground_hwnd from computer_observe." },
                 "ref_id": { "type": "string", "description": "UIA element ref_id (e.g. u1)." },
-                "text": { "type": "string", "description": "Non-secret text for set_text_ref." },
+                "text": { "type": "string", "description": "Non-secret text for set_text_ref or type_text (supports Unicode/Chinese)." },
+                "press_enter": { "type": "boolean", "description": "For type_text: press Enter after pasting (default false)." },
                 "x": { "type": "integer", "description": "Screen X coordinate for click_point." },
                 "y": { "type": "integer", "description": "Screen Y coordinate for click_point." },
                 "double": { "type": "boolean", "description": "Double-click flag for click_point." },
@@ -495,6 +528,19 @@ fn parse_desktop_action(args: &Value) -> Result<DesktopAction, String> {
                 .and_then(Value::as_str)
                 .ok_or_else(|| "'text' is required".to_string())?
                 .to_string(),
+        }),
+        "type_text" => Ok(DesktopAction::TypeText {
+            expected_observation_id: required_str(args, "expected_observation_id")?,
+            expected_hwnd: required_u64(args, "expected_hwnd")?,
+            text: args
+                .get("text")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "'text' is required".to_string())?
+                .to_string(),
+            press_enter: args
+                .get("press_enter")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
         }),
         "click_point" => Ok(DesktopAction::ClickPoint {
             expected_observation_id: required_str(args, "expected_observation_id")?,
@@ -882,5 +928,68 @@ mod tests {
         let elems = formatted["elements"].as_array().unwrap();
         assert_eq!(elems.len(), 1);
         assert!(elems[0].as_str().unwrap().contains("u399 [Button] 发送消息"));
+    }
+
+    #[tokio::test]
+    async fn format_prioritizes_edit_controls_and_type_text_executes() {
+        let mut elements = Vec::new();
+        for i in 1..=80 {
+            elements.push(UiaElementRef {
+                ref_id: format!("u{i}"),
+                automation_id: String::new(),
+                control_type: "ControlType.Button".into(),
+                name: format!("普通按钮 {i}"),
+                bounds: [0, i, 60, i + 20],
+            });
+        }
+        elements.push(UiaElementRef {
+            ref_id: "u399".into(),
+            automation_id: "chat-input".into(),
+            control_type: "ControlType.Edit".into(),
+            name: "键入消息".into(),
+            bounds: [800, 1650, 2600, 1750],
+        });
+        let obs = DesktopObservation {
+            observation_id: "dobs-edit".into(),
+            foreground_hwnd: 198072,
+            process_name: "ms-teams.exe".into(),
+            window_title: "Teams".into(),
+            uia_tree_digest: "abc".into(),
+            screen_hash: "def".into(),
+            elements,
+            screenshot_path: PathBuf::from("dobs-edit.png"),
+            timestamp_ms: 1_000,
+        };
+        let formatted = format_desktop_observation(&obs);
+        let elems = formatted["elements"].as_array().unwrap();
+        assert_eq!(elems.len(), MAX_COMPACT_ELEMENTS);
+        assert!(elems[0].as_str().unwrap().contains("u399 [Edit] 键入消息"));
+
+        let tmp = tempfile::tempdir().unwrap();
+        let (reg, exec_calls, _, _) = make_reg_with_cfg(
+            tmp.path().to_path_buf(),
+            None,
+            ComputerConfig {
+                enabled: true,
+                require_approval: false,
+                ..ComputerConfig::default()
+            },
+            vec![],
+        );
+        reg.execute("computer_observe", &json!({})).await;
+        let out = reg
+            .execute(
+                "computer_act",
+                &json!({
+                    "action": "type_text",
+                    "expected_observation_id": "dobs-1",
+                    "expected_hwnd": 77,
+                    "text": "老登起飞",
+                    "press_enter": true
+                }),
+            )
+            .await;
+        assert!(out.contains("\"status\":\"ok\""), "{out}");
+        assert_eq!(exec_calls.get(), 1);
     }
 }
