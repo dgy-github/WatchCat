@@ -10,7 +10,7 @@ use crate::deliverable_validator::DeliverableCheck;
 use super::tool_dispatch::{self, DispatchStop};
 use super::{dump_args, emit, trace, AgentLoop, EventSink, LoopEvent, TurnResult};
 use crate::hooks::{run_matching_hooks, HookEvent};
-use crate::tools::python_check;
+use crate::language_checker::PendingLanguageFailure;
 use crate::turn_context::TurnContextRequest;
 
 const MEMORY_RECALL_MAX_ENTRIES: usize = 6;
@@ -237,57 +237,56 @@ pub(super) async fn run(
             && response.finish_reason != "error"
             && !response.content.trim().is_empty()
         {
-            let evidence =
-                match tokio::time::timeout_at(deadline, python_check::recheck(&agent.tools.ctx))
-                    .await
-                {
-                    Ok(evidence) => evidence,
-                    Err(_) => return interrupted_result(agent, iteration + 1, state, true),
-                };
-            if !evidence.is_empty() {
-                let note = format!("[Runtime syntax verification]\n{}", evidence.join("\n"));
-                if !prompt.trailing_runtime_notes.contains(&note) {
-                    // Durable evidence goes to provenance, not to a fake
-                    // assistant message; the runtime note is model-only.
-                    for item in &evidence {
-                        let Ok(data) = serde_json::from_str::<Value>(item) else {
-                            continue;
-                        };
-                        let Some(path) = data["path"].as_str() else {
-                            continue;
-                        };
-                        let mut hashes = std::collections::BTreeMap::new();
-                        if let Some(hash) = data["content_sha256"].as_str() {
-                            hashes.insert(path.to_owned(), hash.to_owned());
+            let reports = match tokio::time::timeout_at(
+                deadline,
+                agent.language_checkers.recheck_all(&agent.tools.ctx),
+            )
+            .await
+            {
+                Ok(reports) => reports,
+                Err(_) => return interrupted_result(agent, iteration + 1, state, true),
+            };
+            let mut rejected = false;
+            for report in reports {
+                if let Some(note) = report.note {
+                    if !prompt.trailing_runtime_notes.contains(&note) {
+                        // Durable evidence goes to provenance, not to a fake
+                        // assistant message; the runtime note is model-only.
+                        for record in report.records {
+                            if let Some(provenance) = record.provenance {
+                                agent.session.record_runtime_verification(
+                                    &record.text,
+                                    provenance,
+                                    &record.status,
+                                );
+                            }
                         }
-                        let status = if data["status"] == "compile_passed" {
-                            "passed"
-                        } else {
-                            "failed"
-                        };
-                        agent.session.record_runtime_verification(
-                            item,
-                            crate::context_trace::RuntimeProvenance {
-                                workspace: data["workspace"].as_str().unwrap_or_default().into(),
-                                checker: "python.compile.-I.-S".into(),
-                                target_paths: vec![path.into()],
-                                content_hashes: hashes,
-                                scope: "python_syntax_only".into(),
-                                source_ref: format!("python_check:{path}"),
-                            },
-                            status,
-                        );
+                        prompt.trailing_runtime_notes.push(note);
                     }
-                    prompt.trailing_runtime_notes.push(note);
+                } else {
+                    for record in report.records {
+                        if let Some(provenance) = record.provenance {
+                            agent.session.record_runtime_verification(
+                                &record.text,
+                                provenance,
+                                &record.status,
+                            );
+                        }
+                    }
+                }
+                if let Some(reason) = report.failure_reason {
+                    rejected = true;
+                    let note = report.rejection_message.unwrap_or_else(|| {
+                        format!(
+                            "Completion rejected: {reason}. Repair edited files and pass validation before finishing."
+                        )
+                    });
+                    if !prompt.trailing_runtime_notes.contains(&note) {
+                        prompt.trailing_runtime_notes.push(note);
+                    }
                 }
             }
-            if let Some(reason) = python_check::failure(&agent.tools.ctx) {
-                let note = format!(
-                    "Completion rejected: {reason}. Repair edited Python files and pass syntax validation before finishing. The latest runtime syntax verification contains the current path/error evidence."
-                );
-                if !prompt.trailing_runtime_notes.contains(&note) {
-                    prompt.trailing_runtime_notes.push(note);
-                }
+            if rejected {
                 continue;
             }
         }
@@ -567,16 +566,15 @@ fn interrupted_result(
         "Stopped by user."
     }
     .to_string();
-    let validation_failure = python_check::failure(&agent.tools.ctx);
-    if let Some(reason) = validation_failure {
-        text.push_str(&format!(" [{reason}]"));
+    let validation_failure = agent.language_checkers.pending_failure(&agent.tools.ctx);
+    if let Some(failure) = &validation_failure {
+        text.push_str(&format!(" [{}]", failure.reason));
     }
     agent.session.add_assistant(&text, None, "");
-    state.finish(
-        text,
-        iterations,
-        validation_failure.unwrap_or(if timed_out { "timeout" } else { "cancelled" }),
-    )
+    let stop_reason = validation_failure
+        .map(|failure| failure.reason)
+        .unwrap_or_else(|| if timed_out { "timeout" } else { "cancelled" }.to_string());
+    state.finish(text, iterations, &stop_reason)
 }
 
 async fn prepare_prompt(
@@ -1026,12 +1024,16 @@ fn tool_budget_result(agent: &mut AgentLoop, iteration: usize, state: TurnState)
         state.tools_used.len(),
         agent.task_budget.max_tool_calls,
     );
-    append_pending_check_failure(python_check::failure(&agent.tools.ctx), &mut text);
+    let pending = agent.language_checkers.pending_failure(&agent.tools.ctx);
+    append_pending_check_failure(pending.as_ref(), &mut text);
     agent.session.add_assistant(&text, None, "");
     state.finish(
         text,
         iteration + 1,
-        python_check::failure(&agent.tools.ctx).unwrap_or("task_budget"),
+        pending
+            .as_ref()
+            .map(|failure| failure.reason.as_str())
+            .unwrap_or("task_budget"),
     )
 }
 
@@ -1044,18 +1046,31 @@ fn model_budget_result(
         "Reached the task budget of {} model calls without finishing. The task may be incomplete.",
         max_model_calls
     );
-    append_pending_check_failure(python_check::failure(&agent.tools.ctx), &mut text);
+    let pending = agent.language_checkers.pending_failure(&agent.tools.ctx);
+    append_pending_check_failure(pending.as_ref(), &mut text);
     agent.session.add_assistant(&text, None, "");
     state.finish(
         text,
         max_model_calls,
-        python_check::failure(&agent.tools.ctx).unwrap_or("task_budget"),
+        pending
+            .as_ref()
+            .map(|failure| failure.reason.as_str())
+            .unwrap_or("task_budget"),
     )
 }
 
-fn append_pending_check_failure(reason: Option<&str>, text: &mut String) {
-    if let Some(reason) = reason {
-        text.push_str(&format!(" Python verification also remains unresolved ({reason}); budget exhaustion prevented further correction."));
+fn append_pending_check_failure(failure: Option<&PendingLanguageFailure>, text: &mut String) {
+    if let Some(failure) = failure {
+        let notice = failure.budget_notice.trim();
+        if !notice.is_empty() {
+            text.push(' ');
+            text.push_str(notice);
+        } else {
+            text.push_str(&format!(
+                " Language verification also remains unresolved ({}); budget exhaustion prevented further correction.",
+                failure.reason
+            ));
+        }
     }
 }
 
@@ -1067,9 +1082,26 @@ mod budget_message_tests {
     fn budget_message_reports_actual_pending_check_reason() {
         for reason in ["compile_failed", "verification_failed"] {
             let mut text = "budget exhausted".to_string();
-            append_pending_check_failure(Some(reason), &mut text);
+            let pending = PendingLanguageFailure {
+                reason: reason.to_string(),
+                budget_notice: format!(
+                    "Python verification also remains unresolved ({reason}); budget exhaustion prevented further correction."
+                ),
+            };
+            append_pending_check_failure(Some(&pending), &mut text);
             assert!(text.contains(reason));
             assert!(text.contains("budget exhausted"));
+
+            let mut fallback = "budget exhausted".to_string();
+            append_pending_check_failure(
+                Some(&PendingLanguageFailure {
+                    reason: reason.to_string(),
+                    budget_notice: String::new(),
+                }),
+                &mut fallback,
+            );
+            assert!(fallback.contains(reason));
+            assert!(fallback.contains("Language verification also remains unresolved"));
         }
 
         let mut text = "budget exhausted".to_string();

@@ -13,6 +13,7 @@ use std::rc::Rc;
 use crate::agent_state::{AgentState, StateRecorder};
 use crate::deliverable_validator::{DeliverableValidator, DeliverableValidatorRegistry};
 use crate::hooks::{run_matching_hooks, HookEvent};
+use crate::language_checker::{LanguageCheckRegistry, LanguageChecker};
 pub use crate::model_provider::Provider;
 use crate::model_provider::StreamDelta;
 use crate::runtime_profile::AgentRuntimeProfile;
@@ -122,6 +123,7 @@ pub struct AgentLoop {
     tool_scheduler: Box<dyn ToolScheduler>,
     turn_context: TurnContextRegistry,
     deliverable_validators: DeliverableValidatorRegistry,
+    language_checkers: LanguageCheckRegistry,
     next_turn_id: u64,
     use_vision_this_turn: bool,
     event_sink: Option<EventSink>,
@@ -253,6 +255,7 @@ impl AgentLoop {
             tool_scheduler: Box::new(BoundedToolScheduler),
             turn_context: TurnContextRegistry::default(),
             deliverable_validators: DeliverableValidatorRegistry::with_defaults(),
+            language_checkers: LanguageCheckRegistry::with_defaults(),
             next_turn_id,
             use_vision_this_turn: false,
             event_sink: None,
@@ -537,6 +540,19 @@ impl AgentLoop {
     /// Remove a deliverable validator by its stable registration name.
     pub fn unregister_deliverable_validator(&mut self, name: &str) -> bool {
         self.deliverable_validators.unregister(name)
+    }
+
+    /// Register a named post-edit language checker for turn completion gates.
+    pub fn register_language_checker(
+        &mut self,
+        checker: Rc<dyn LanguageChecker>,
+    ) -> Result<(), String> {
+        self.language_checkers.register(checker)
+    }
+
+    /// Remove a language checker by its stable registration name.
+    pub fn unregister_language_checker(&mut self, name: &str) -> bool {
+        self.language_checkers.unregister(name)
     }
 
     pub fn with_context_edit(mut self, policy: ContextEditPolicy) -> Self {
@@ -1044,7 +1060,7 @@ impl AgentLoop {
         if role == crate::outcome::TaskRole::Primary {
             if self.feedback_memory_mode == "on"
                 && outcome.verification.as_deref() != Some("failed")
-                && crate::tools::python_check::failure(&self.tools.ctx).is_none()
+                && self.language_checkers.pending_failure(&self.tools.ctx).is_none()
             {
                 if let Some(mem) = self.recall_memory_store() {
                     if let Ok(idx) = crate::memory_index::MemoryIndex::for_store(&mem) {

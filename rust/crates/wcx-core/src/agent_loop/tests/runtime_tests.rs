@@ -817,3 +817,236 @@ async fn custom_deliverable_validator_gates_completion_and_injects_trailing_remi
         "call 3 still carried satisfied rejection reminder: {call3_tail}"
     );
 }
+
+#[tokio::test]
+async fn unregistering_python_language_checker_skips_python_completion_gate() {
+    let ws = tmpdir("unregister_python_checker");
+    let provider = ScriptedProvider::new(vec![
+        assistant_toolcall(vec![tc(
+            "py-1",
+            "apply_patch",
+            json!({"patch": "*** Begin Patch\n*** Add File: bad.py\n+    x = 1\n*** End Patch"}),
+        )]),
+        ModelResponse {
+            content: "All done".into(),
+            ..Default::default()
+        },
+    ]);
+    let mut loop_ = build(&ws, Box::new(provider)).with_max_iterations(2);
+
+    assert!(loop_.unregister_language_checker("python"));
+    assert!(!loop_.unregister_language_checker("python"));
+
+    let result = loop_.run_turn(json!("Edit the Python file"), None).await;
+    assert_eq!(result.stop_reason, "completed");
+    assert_eq!(result.iterations, 2);
+}
+
+struct JsonLanguageChecker;
+
+impl JsonLanguageChecker {
+    fn check_config(ctx: &ToolContext) -> Option<Result<String, String>> {
+        let path = ctx.workspace.join("config.json");
+        let content = std::fs::read_to_string(&path).ok()?;
+        let status = serde_json::from_str::<Value>(&content)
+            .map(|_| "passed".to_string())
+            .map_err(|err| err.to_string());
+        Some(status)
+    }
+}
+
+#[async_trait(?Send)]
+impl crate::language_checker::LanguageChecker for JsonLanguageChecker {
+    fn name(&self) -> &str {
+        "json"
+    }
+
+    async fn recheck(&self, ctx: &ToolContext) -> crate::language_checker::LanguageCheckReport {
+        use crate::context_trace::RuntimeProvenance;
+        use crate::language_checker::{LanguageCheckRecord, LanguageCheckReport};
+
+        let Some(status) = Self::check_config(ctx) else {
+            return LanguageCheckReport::default();
+        };
+        let path = ctx.workspace.join("config.json");
+        let path_str = path.to_string_lossy().to_string();
+        let (record_status, text, failure_reason, rejection_message) = match status {
+            Ok(_) => (
+                "passed".to_string(),
+                json!({"path": path_str, "status": "json_valid"}).to_string(),
+                None,
+                None,
+            ),
+            Err(err) => (
+                "failed".to_string(),
+                json!({"path": path_str, "status": "json_syntax_failed", "error": err}).to_string(),
+                Some("json_syntax_failed".to_string()),
+                Some(format!(
+                    "Completion rejected by json checker: {err}. Fix config.json before finishing."
+                )),
+            ),
+        };
+        let note = format!("[JSON syntax verification]\n{text}");
+        LanguageCheckReport {
+            note: Some(note),
+            records: vec![LanguageCheckRecord {
+                text,
+                provenance: Some(RuntimeProvenance {
+                    workspace: ctx.workspace.to_string_lossy().to_string(),
+                    checker: "json.parse".into(),
+                    target_paths: vec![path_str],
+                    content_hashes: std::collections::BTreeMap::new(),
+                    scope: "json_syntax_only".into(),
+                    source_ref: "json_check:config.json".into(),
+                }),
+                status: record_status,
+            }],
+            failure_reason,
+            rejection_message,
+        }
+    }
+
+    fn pending_failure(
+        &self,
+        ctx: &ToolContext,
+    ) -> Option<crate::language_checker::PendingLanguageFailure> {
+        match Self::check_config(ctx) {
+            Some(Err(err)) => Some(crate::language_checker::PendingLanguageFailure {
+                reason: "json_syntax_failed".into(),
+                budget_notice: format!("JSON verification remains unresolved: {err}."),
+            }),
+            _ => None,
+        }
+    }
+}
+
+#[tokio::test]
+async fn custom_language_checker_blocks_completion_records_provenance_and_passes_after_fix() {
+    struct JsonScriptProvider {
+        calls: Cell<usize>,
+        captured: Rc<RefCell<Vec<Vec<Value>>>>,
+    }
+
+    #[async_trait(?Send)]
+    impl Provider for JsonScriptProvider {
+        fn model(&self) -> &str {
+            "json-scripted"
+        }
+
+        async fn chat(&self, messages: &[Value], _t: &[Value], _r: Option<&str>) -> ModelResponse {
+            let idx = self.calls.get();
+            self.calls.set(idx + 1);
+            self.captured.borrow_mut().push(messages.to_vec());
+            match idx {
+                0 => assistant_toolcall(vec![tc(
+                    "j-1",
+                    "apply_patch",
+                    json!({
+                        "patch": "*** Begin Patch\n*** Add File: config.json\n+{invalid\n*** End Patch"
+                    }),
+                )]),
+                1 => ModelResponse {
+                    content: "done".into(),
+                    ..Default::default()
+                },
+                2 => assistant_toolcall(vec![tc(
+                    "j-2",
+                    "apply_patch",
+                    json!({
+                        "patch": "*** Begin Patch\n*** Update File: config.json\n-{invalid\n+{\"ok\": true}\n*** End Patch"
+                    }),
+                )]),
+                _ => ModelResponse {
+                    content: "fixed".into(),
+                    ..Default::default()
+                },
+            }
+        }
+    }
+
+    let ws = tmpdir("custom_json_checker");
+    let captured = Rc::new(RefCell::new(Vec::new()));
+    let tools = ToolRegistry::new(ToolContext::new(
+        ws.clone(),
+        SandboxPolicy::new(WORKSPACE_WRITE, &ws),
+    ));
+    let session = Session::with_log("system prompt", Some(ws.join("s.jsonl")));
+    let mut agent = AgentLoop::new(
+        Box::new(JsonScriptProvider {
+            calls: Cell::new(0),
+            captured: captured.clone(),
+        }),
+        tools,
+        session,
+    )
+    .with_max_iterations(5);
+    agent
+        .register_language_checker(Rc::new(JsonLanguageChecker))
+        .unwrap();
+
+    let result = agent.run_turn(json!("update config.json"), None).await;
+    assert_eq!(result.stop_reason, "completed");
+    assert_eq!(result.iterations, 4);
+    assert_eq!(result.final_text, "fixed");
+
+    let calls = captured.borrow();
+    assert_eq!(calls.len(), 4);
+    let call2_sys: String = calls[2]
+        .iter()
+        .filter(|m| m["role"] == "system")
+        .filter_map(|m| m["content"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(!call2_sys.contains("Completion rejected by json checker"));
+    let call2_tail = calls[2].last().and_then(|m| m["content"].as_str()).unwrap_or("");
+    assert!(
+        call2_tail.contains("Completion rejected by json checker"),
+        "expected trailing json rejection reminder, got: {call2_tail}"
+    );
+
+    let records = agent.session.trace_store().unwrap().records();
+    assert!(records.iter().any(|r| {
+        r.kind == crate::context_trace::SourceKind::RuntimeVerification
+            && r.runtime
+                .as_ref()
+                .is_some_and(|rt| rt.checker == "json.parse")
+            && r.status.as_deref() == Some("failed")
+    }));
+    assert!(records.iter().any(|r| {
+        r.kind == crate::context_trace::SourceKind::RuntimeVerification
+            && r.runtime
+                .as_ref()
+                .is_some_and(|rt| rt.checker == "json.parse")
+            && r.status.as_deref() == Some("passed")
+    }));
+}
+
+#[tokio::test]
+async fn custom_language_checker_overrides_budget_stop_reason_and_notice() {
+    let ws = tmpdir("custom_json_checker_budget");
+    let provider = ScriptedProvider::new(vec![
+        assistant_toolcall(vec![tc(
+            "j-1",
+            "apply_patch",
+            json!({
+                "patch": "*** Begin Patch\n*** Add File: config.json\n+{invalid\n*** End Patch"
+            }),
+        )]),
+        ModelResponse {
+            content: "done".into(),
+            ..Default::default()
+        },
+    ]);
+    let mut agent = build(&ws, Box::new(provider)).with_max_iterations(2);
+    agent
+        .register_language_checker(Rc::new(JsonLanguageChecker))
+        .unwrap();
+
+    let result = agent.run_turn(json!("write config.json"), None).await;
+    assert_eq!(result.stop_reason, "json_syntax_failed");
+    assert!(
+        result.final_text.contains("JSON verification remains unresolved"),
+        "{}",
+        result.final_text
+    );
+}

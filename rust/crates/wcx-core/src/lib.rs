@@ -29,6 +29,7 @@ pub mod goal_tools;
 pub mod hooks;
 pub mod instruction_state;
 pub mod isolate;
+pub mod language_checker;
 pub mod lsp_tool;
 pub mod mcp_tool;
 pub mod media_tools;
@@ -129,6 +130,10 @@ pub use goal_tools::{GoalAuthoritySource, GoalToolService, GoalTurnAuthority, St
 pub use hooks::{HookEvent, HookOutcome};
 pub use instruction_state::{
     Instruction, InstructionLedger, InstructionStatus, Origin as InstructionOrigin, Polarity,
+};
+pub use language_checker::{
+    LanguageCheckRecord, LanguageCheckRegistry, LanguageCheckReport, LanguageChecker,
+    PendingLanguageFailure, PythonLanguageChecker,
 };
 pub use lsp_tool::{LspProvider, LspRequest, LspTool};
 pub use mcp_tool::{prepare_mcp_server_tools, register_mcp_server};
