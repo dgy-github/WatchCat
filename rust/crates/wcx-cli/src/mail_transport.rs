@@ -1019,16 +1019,16 @@ pub(crate) fn parse_agently_download_json(raw: &str, dest_dir: &Path) -> Result<
             "rejected attachment path traversal outside staging dir: {saved_raw}"
         ));
     }
-    let resolved = if saved_path.is_absolute() {
-        saved_path.to_path_buf()
-    } else {
-        dest_dir.join(saved_path)
-    };
-    if saved_path.is_absolute() && !resolved.starts_with(dest_dir) {
+    if (saved_path.is_absolute() || saved_path.has_root()) && !saved_path.starts_with(dest_dir) {
         return Err(format!(
             "rejected absolute attachment path outside staging dir: {saved_raw}"
         ));
     }
+    let resolved = if saved_path.is_absolute() || saved_path.has_root() {
+        saved_path.to_path_buf()
+    } else {
+        dest_dir.join(saved_path)
+    };
     if let (Ok(canon_dest), Ok(canon_file)) = (dest_dir.canonicalize(), resolved.canonicalize()) {
         if !canon_file.starts_with(&canon_dest) {
             return Err(format!(
@@ -1324,5 +1324,12 @@ mod tests {
 
         let abs_escape = r#"{"ok": true, "data": {"saved_to": "/etc/passwd"}}"#;
         assert!(parse_agently_download_json(abs_escape, dest).is_err());
+
+        #[cfg(windows)]
+        {
+            let win_drive_escape =
+                r#"{"ok": true, "data": {"saved_to": "C:\\Windows\\System32\\cmd.exe"}}"#;
+            assert!(parse_agently_download_json(win_drive_escape, dest).is_err());
+        }
     }
 }
