@@ -87,16 +87,27 @@ async fn memory_recall_is_sent_as_query_scoped_system_note() {
 
     assert_eq!(r.stop_reason, "completed");
     let messages = seen.borrow();
+    assert!(!messages.iter().any(|m| {
+        m["role"] == "system"
+            && m["content"]
+                .as_str()
+                .unwrap_or("")
+                .contains("[memory recall for this prompt]")
+    }));
     let note = messages
-        .iter()
-        .find(|m| {
-            m["role"] == "system"
+        .last()
+        .filter(|m| {
+            m["role"] == "user"
+                && m["content"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("<runtime_reminder>")
                 && m["content"]
                     .as_str()
                     .unwrap_or("")
                     .contains("[memory recall for this prompt]")
         })
-        .expect("query-scoped memory recall note is sent");
+        .expect("query-scoped memory recall note is sent in trailing <runtime_reminder>");
     assert!(note["content"]
         .as_str()
         .unwrap_or("")
@@ -120,23 +131,86 @@ async fn registered_context_provider_is_query_scoped_and_reversible() {
         .unwrap();
 
     loop_.run_turn(json!("first question"), None).await;
-    assert!(seen.borrow().iter().any(|message| {
-        message["role"] == "system"
-            && message["content"]
-                .as_str()
-                .unwrap_or_default()
-                .contains("[plugin context]\nquery=first question")
-    }));
-
-    assert!(loop_.unregister_context_provider("static-test-context"));
-    loop_.run_turn(json!("second question"), None).await;
     assert!(!seen.borrow().iter().any(|message| {
         message["role"] == "system"
             && message["content"]
                 .as_str()
                 .unwrap_or_default()
-                .contains("query=second question")
+                .contains("[plugin context]")
     }));
+    assert!(seen.borrow().last().is_some_and(|message| {
+        let content = message["content"].as_str().unwrap_or_default();
+        message["role"] == "user"
+            && content.contains("<runtime_reminder>")
+            && content.contains("[plugin context]\nquery=first question")
+    }));
+
+    assert!(loop_.unregister_context_provider("static-test-context"));
+    loop_.run_turn(json!("second question"), None).await;
+    assert!(!seen.borrow().iter().any(|message| {
+        message["content"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("query=second question")
+    }));
+}
+
+#[tokio::test]
+async fn multi_turn_dynamic_notes_keep_system_and_history_prefix_byte_stable() {
+    let ws = tmpdir("kv_cache_prefix_stability");
+    let mut store = MemoryStore::new(ws.join(".wcx").join("memory"));
+    store
+        .remember("Windows builds use GNU target", &["build".into()], 1)
+        .unwrap();
+    store
+        .remember("Linux CI runs inside ubuntu-latest", &["ci".into()], 2)
+        .unwrap();
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let ctx = ToolContext::new(ws.clone(), SandboxPolicy::new(WORKSPACE_WRITE, &ws))
+        .with_memory(Rc::new(store));
+    let mut loop_ = AgentLoop::new(
+        Box::new(CapturingProvider { seen: seen.clone() }),
+        ToolRegistry::new(ctx),
+        Session::new("stable system prompt"),
+    );
+    loop_
+        .register_context_provider(Rc::new(StaticContextProvider))
+        .unwrap();
+
+    loop_
+        .run_turn(json!("first question about GNU target"), None)
+        .await;
+    let turn1 = seen.borrow().clone();
+    loop_
+        .run_turn(json!("second question about Linux CI"), None)
+        .await;
+    let turn2 = seen.borrow().clone();
+
+    let sys1: Vec<&Value> = turn1.iter().filter(|m| m["role"] == "system").collect();
+    let sys2: Vec<&Value> = turn2.iter().filter(|m| m["role"] == "system").collect();
+    assert_eq!(sys1, sys2, "system prefix must remain 100% byte-identical");
+
+    // Turn 1's user message in Turn 2's history carries no stale <runtime_reminder>.
+    let hist_user1 = turn2
+        .iter()
+        .find(|m| {
+            m["role"] == "user"
+                && m["content"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("first question about GNU target")
+        })
+        .expect("turn 1 user message stays in history");
+    assert!(!hist_user1["content"]
+        .as_str()
+        .unwrap_or("")
+        .contains("<runtime_reminder>"));
+
+    // Turn 2's dynamic recall sits exclusively in the trailing message reminder.
+    let last2 = turn2.last().unwrap()["content"].as_str().unwrap_or("");
+    assert!(last2.contains("<runtime_reminder>"), "{last2}");
+    assert!(last2.contains("ubuntu-latest"), "{last2}");
+    assert!(last2.contains("query=second question about Linux CI"), "{last2}");
 }
 
 #[tokio::test]
@@ -229,8 +303,15 @@ async fn user_prompt_hook_output_is_sent_as_system_note() {
 
     assert_eq!(r.stop_reason, "completed");
     let messages = seen.borrow();
-    assert!(messages.iter().any(|m| {
+    assert!(!messages.iter().any(|m| {
         m["role"] == "system" && m["content"].as_str().unwrap_or("").contains("prompt-note")
+    }));
+    assert!(messages.last().is_some_and(|m| {
+        let content = m["content"].as_str().unwrap_or("");
+        m["role"] == "user"
+            && content.contains("<runtime_reminder>")
+            && content.contains("[user_prompt hook output]")
+            && content.contains("prompt-note")
     }));
 }
 

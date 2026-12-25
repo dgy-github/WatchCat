@@ -237,7 +237,7 @@ pub(super) async fn run(
                 };
             if !evidence.is_empty() {
                 let note = format!("[Runtime syntax verification]\n{}", evidence.join("\n"));
-                if !prompt.runtime_notes.contains(&note) {
+                if !prompt.trailing_runtime_notes.contains(&note) {
                     // Durable evidence goes to provenance, not to a fake
                     // assistant message; the runtime note is model-only.
                     for item in &evidence {
@@ -269,15 +269,15 @@ pub(super) async fn run(
                             status,
                         );
                     }
-                    prompt.runtime_notes.push(note);
+                    prompt.trailing_runtime_notes.push(note);
                 }
             }
             if let Some(reason) = python_check::failure(&agent.tools.ctx) {
                 let note = format!(
                     "Completion rejected: {reason}. Repair edited Python files and pass syntax validation before finishing. The latest runtime syntax verification contains the current path/error evidence."
                 );
-                if !prompt.runtime_notes.contains(&note) {
-                    prompt.runtime_notes.push(note);
+                if !prompt.trailing_runtime_notes.contains(&note) {
+                    prompt.trailing_runtime_notes.push(note);
                 }
                 continue;
             }
@@ -398,7 +398,7 @@ pub(super) async fn run(
                     && iteration + 1 < max_model_calls
                 {
                     state.verification_corrections += 1;
-                    prompt.runtime_notes.push(format!(
+                    prompt.trailing_runtime_notes.push(format!(
                         "{feedback}\nRejected draft data:\n{}",
                         crate::verification::evidence::redact(&response.content)
                     ));
@@ -596,15 +596,21 @@ async fn prepare_prompt(
         return Err(TurnState::default().finish(text, 0, "blocked"));
     }
 
-    let mut runtime_notes = Vec::new();
+    // Keep `runtime_notes` empty at turn start (reserved exclusively for
+    // compaction-boundary hook output that already rewrites history). All
+    // per-turn dynamic context lives in `trailing_runtime_notes` so the
+    // multi-turn `system + static_notes + prior_turns` prefix stays 100%
+    // byte-stable for provider KV-cache hits.
+    let runtime_notes = Vec::new();
+    let mut trailing_runtime_notes = Vec::new();
     if !hook.notes.trim().is_empty() {
-        runtime_notes.push(format!("[user_prompt hook output]\n{}", hook.notes));
+        trailing_runtime_notes.push(format!("[user_prompt hook output]\n{}", hook.notes));
     }
     let context_request = TurnContextRequest {
         user_input: user_input.clone(),
         query: tool_query.clone(),
     };
-    runtime_notes.extend(agent.turn_context.collect(&context_request).await);
+    trailing_runtime_notes.extend(agent.turn_context.collect(&context_request).await);
     let memory = agent
         .tools
         .service::<crate::plugins::MemoryServiceDescriptor>("memory")
@@ -626,15 +632,12 @@ async fn prepare_prompt(
     agent.last_recalled_note_ids = recall.note_ids;
     agent.last_memory_rank_changed = recall.rank_changed;
     if !recall.text.is_empty() {
-        runtime_notes.push(format!("[memory recall for this prompt]\n{}", recall.text));
+        trailing_runtime_notes.push(format!("[memory recall for this prompt]\n{}", recall.text));
     }
-    let mut trailing_runtime_notes = Vec::new();
     if let Some(global_memory) = &agent.tools.ctx.global_memory {
         let now_i64 = i64::try_from(crate::outcome::now_millis()).unwrap_or(i64::MAX);
         let global_recall = global_memory.recall_for_prompt(&tool_query, now_i64, 3, 4);
         if !global_recall.text.is_empty() {
-            // Keep dynamic global memory recall in the trailing reminder slot so
-            // the multi-turn system prefix stays byte-stable for KV cache hits.
             trailing_runtime_notes.push(format!(
                 "[global personal memory]\n{}",
                 global_recall.text
