@@ -271,6 +271,37 @@ impl Default for ComputerConfig {
     }
 }
 
+/// Real-time Feishu / Lark IM channel configuration (`[feishu]` in `~/.watchcat/config.toml`).
+///
+/// Backed by the local `lark-cli` session (`event consume im.message.receive_v1 --as bot`).
+/// Defaults to `enabled = false` (fail-closed) and requires a non-empty `allowed_open_ids`
+/// whitelist before enabling.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct FeishuConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub allowed_open_ids: Vec<String>,
+    #[serde(default)]
+    pub allow_group_mentions: bool,
+    #[serde(default = "default_true")]
+    pub send_screenshots: bool,
+    #[serde(default)]
+    pub cli_bin: String,
+}
+
+impl Default for FeishuConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            allowed_open_ids: Vec::new(),
+            allow_group_mentions: false,
+            send_screenshots: true,
+            cli_bin: String::new(),
+        }
+    }
+}
+
 /// Resolved runtime configuration — mirrors the Python `Config` dataclass.
 ///
 /// The API key is never logged or printed; use [`Config::redacted`] for
@@ -355,6 +386,8 @@ pub struct Config {
     pub browser: BrowserConfig,
     /// Controlled Computer Use (Windows UIA) configuration (`[computer]`).
     pub computer: ComputerConfig,
+    /// Real-time Feishu / Lark IM channel configuration (`[feishu]`).
+    pub feishu: FeishuConfig,
     pub hooks: Vec<HookConfig>,
     /// MCP servers loaded from `~/.watchcat/mcp.toml`.
     pub mcp_servers: Vec<McpServerConfig>,
@@ -414,6 +447,7 @@ impl Default for Config {
             agent_mail: AgentMailConfig::default(),
             browser: BrowserConfig::default(),
             computer: ComputerConfig::default(),
+            feishu: FeishuConfig::default(),
             hooks: vec![],
             mcp_servers: vec![],
         }
@@ -570,6 +604,19 @@ impl Config {
                 )));
             }
         }
+        if self.feishu.enabled {
+            let has_open_id = self
+                .feishu
+                .allowed_open_ids
+                .iter()
+                .any(|s| !s.trim().is_empty());
+            if !has_open_id {
+                return Err(ConfigError(
+                    "Invalid feishu.allowed_open_ids: at least one allowed open_id is required when feishu.enabled = true."
+                        .to_string(),
+                ));
+            }
+        }
         if !(1..=128).contains(&self.max_parallel_tool_calls) {
             return Err(ConfigError(format!(
                 "Invalid max_parallel_tool_calls {}; expected an integer from 1 to 128.",
@@ -660,6 +707,7 @@ impl Config {
             "agent_mail_enabled",
             self.agent_mail.enabled.to_string(),
         );
+        m.insert("feishu_enabled", self.feishu.enabled.to_string());
         m.insert(
             "agent_mail_username",
             if self.agent_mail.username.is_empty() {
@@ -877,5 +925,29 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("allowed_senders"));
+    }
+
+    #[test]
+    fn feishu_defaults_fail_closed_and_requires_allowed_open_ids() {
+        let mut cfg = Config {
+            api_key: "k".into(),
+            ..Config::default()
+        };
+        assert!(!cfg.feishu.enabled);
+        assert!(!cfg.feishu.allow_group_mentions);
+        assert!(cfg.feishu.send_screenshots);
+        cfg.validate().expect("disabled feishu validates");
+
+        cfg.feishu.enabled = true;
+        let err = cfg.validate().unwrap_err();
+        assert!(err.to_string().contains("feishu.allowed_open_ids"));
+
+        cfg.feishu.allowed_open_ids = vec!["ou_452617ab23fd3bf8dd77fc36f9ca801a".into()];
+        cfg.validate()
+            .expect("enabled feishu with open_id whitelist validates");
+        assert_eq!(
+            cfg.redacted().get("feishu_enabled").map(String::as_str),
+            Some("true")
+        );
     }
 }

@@ -24,6 +24,7 @@ pub mod custom_commands;
 pub mod deliverable_validator;
 pub mod editor_tool;
 pub mod event_connectors;
+pub mod feishu_channel;
 pub mod genome;
 pub mod goal_tools;
 pub mod hooks;
@@ -125,6 +126,11 @@ pub use event_connectors::{
     upsert_workspace_connector, ConnectorCursor, ConnectorPollReport, ConnectorSpec,
     ConnectorStatusView, FeedTransport, LocalOnlyFeedTransport, ManageConnectorsTool,
     ParsedCalendarEvent, ParsedEmailItem,
+};
+pub use feishu_channel::{
+    admit_feishu_message, feishu_state_path, load_feishu_state, save_feishu_state,
+    FeishuAdmissionOutcome, FeishuCommandKind, FeishuEgressTransport, FeishuInboundMessage,
+    FeishuIngressTransport, FeishuOutboundReply, FeishuRejectReason, FeishuState,
 };
 pub use genome::Genome;
 pub use goal_tools::{GoalAuthoritySource, GoalToolService, GoalTurnAuthority, StageDraftTool};

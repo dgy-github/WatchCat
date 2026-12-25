@@ -340,6 +340,61 @@ fn parse_computer(raw: &Table, env: &HashMap<String, String>) -> crate::Computer
     cfg
 }
 
+fn parse_feishu(raw: &Table, env: &HashMap<String, String>) -> crate::FeishuConfig {
+    let mut cfg = crate::FeishuConfig::default();
+    if let Some(table) = raw.get("feishu").and_then(|v| v.as_table()) {
+        if let Some(enabled) = table.get("enabled").and_then(|v| v.as_bool()) {
+            cfg.enabled = enabled;
+        }
+        if let Some(arr) = table.get("allowed_open_ids").and_then(|v| v.as_array()) {
+            cfg.allowed_open_ids = arr
+                .iter()
+                .filter_map(|item| item.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+        }
+        if let Some(v) = table.get("allow_group_mentions").and_then(|v| v.as_bool()) {
+            cfg.allow_group_mentions = v;
+        }
+        if let Some(v) = table.get("send_screenshots").and_then(|v| v.as_bool()) {
+            cfg.send_screenshots = v;
+        }
+        if let Some(v) = str_val(table, "cli_bin") {
+            cfg.cli_bin = v.trim().to_string();
+        }
+    }
+    if let Some(v) = env.get("WCX_FEISHU_ENABLED").filter(|v| !v.is_empty()) {
+        cfg.enabled = as_bool(Some(v.as_str()), cfg.enabled);
+    }
+    if let Some(v) = env
+        .get("WCX_FEISHU_ALLOWED_OPEN_IDS")
+        .filter(|v| !v.is_empty())
+    {
+        cfg.allowed_open_ids = v
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+    }
+    if let Some(v) = env
+        .get("WCX_FEISHU_ALLOW_GROUP_MENTIONS")
+        .filter(|v| !v.is_empty())
+    {
+        cfg.allow_group_mentions = as_bool(Some(v.as_str()), cfg.allow_group_mentions);
+    }
+    if let Some(v) = env
+        .get("WCX_FEISHU_SEND_SCREENSHOTS")
+        .filter(|v| !v.is_empty())
+    {
+        cfg.send_screenshots = as_bool(Some(v.as_str()), cfg.send_screenshots);
+    }
+    if let Some(v) = env.get("WCX_FEISHU_CLI_BIN").filter(|v| !v.is_empty()) {
+        cfg.cli_bin = v.trim().to_string();
+    }
+    cfg
+}
+
 fn parse_hooks(raw: &Table) -> Vec<HookConfig> {
     raw.get("hooks")
         .and_then(|v| v.as_array())
@@ -877,6 +932,7 @@ pub(crate) fn load_config_impl(
         agent_mail: parse_agent_mail(&nano_raw, env),
         browser: parse_browser(&nano_raw, env),
         computer: parse_computer(&nano_raw, env),
+        feishu: parse_feishu(&nano_raw, env),
         hooks: parse_hooks(&nano_raw),
         mcp_servers: vec![],
     };

@@ -1022,7 +1022,7 @@ pub fn extract_quoted_correlation_refs(full_text: &str) -> Vec<String> {
     out
 }
 
-fn extract_bracket_tag(text: &str, prefix: &str) -> Option<String> {
+pub(crate) fn extract_bracket_tag(text: &str, prefix: &str) -> Option<String> {
     let lower_text = text.to_ascii_lowercase();
     let lower_prefix = prefix.to_ascii_lowercase();
     let needle = format!("[{lower_prefix}");
@@ -1038,7 +1038,68 @@ fn extract_bracket_tag(text: &str, prefix: &str) -> Option<String> {
     }
 }
 
-fn parse_draft_decision(clean_body: &str) -> DraftDecision {
+pub(crate) fn is_explicit_draft_decision_text(clean_body: &str) -> bool {
+    let trimmed = clean_body.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let first_line = trimmed.lines().next().unwrap_or("").trim();
+    let lower = first_line.to_ascii_lowercase();
+    let normalized = lower.trim_matches(|c: char| matches!(c, '。' | '.' | '!' | '！' | ',' | '，'));
+    if matches!(
+        normalized,
+        "同意"
+            | "通过"
+            | "确认"
+            | "采纳"
+            | "好"
+            | "好的"
+            | "可以"
+            | "发送"
+            | "approve"
+            | "approved"
+            | "accept"
+            | "yes"
+            | "ok"
+            | "lgtm"
+            | "send"
+    ) {
+        return true;
+    }
+    for prefix in [
+        "忽略", "取消", "放弃", "拒绝", "不用了", "无需处理", "dismiss", "reject", "cancel",
+        "ignore", "no", "skip",
+    ] {
+        if normalized == prefix {
+            return true;
+        }
+        if let Some(rest) = first_line.strip_prefix(prefix) {
+            let reason = rest
+                .trim_start_matches([':', '：', '-', '—', ' ', ',', '，'])
+                .trim();
+            if !reason.is_empty() && reason.len() <= 240 {
+                return true;
+            }
+        }
+        if prefix.is_ascii()
+            && first_line.len() > prefix.len()
+            && first_line.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+        {
+            let rest = &first_line[prefix.len()..];
+            if rest.starts_with([':', '：', '-', '—', ' ']) {
+                let reason = rest
+                    .trim_start_matches([':', '：', '-', '—', ' '])
+                    .trim();
+                if !reason.is_empty() {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+pub(crate) fn parse_draft_decision(clean_body: &str) -> DraftDecision {
     let trimmed = clean_body.trim();
     let first_line = trimmed.lines().next().unwrap_or("").trim();
     let lower = first_line.to_ascii_lowercase();

@@ -19,20 +19,23 @@ use wcx_app_server::{
     plan_due_background_wakes, AppServer, GoalRoundDriveOutcome, GoalRoundDriver,
     TriggeredGoalDriveOutcome,
 };
-use wcx_config::{load_config, AgentMailConfig, Config, Overrides};
+use wcx_config::{load_config, AgentMailConfig, Config, FeishuConfig, Overrides};
 use wcx_core::{
-    admit_inbound_mail, build_digest_mail_report, default_global_watchcat_dir,
-    discover_codex_hooks, discover_skills, evaluate_delivery_posture_for_workspace,
-    format_mail_attachments_context, global_memory_db_path, list_pending_inbox_draft_summaries,
-    load_agent_mail_state, load_personal_profile, load_workspace_instructions, new_session_id,
+    admit_feishu_message, admit_inbound_mail, build_digest_mail_report,
+    default_global_watchcat_dir, discover_codex_hooks, discover_skills,
+    evaluate_delivery_posture_for_workspace, format_mail_attachments_context,
+    global_memory_db_path, list_pending_inbox_draft_summaries, load_agent_mail_state,
+    load_feishu_state, load_personal_profile, load_workspace_instructions, new_session_id,
     poll_workspace_connectors, resolve_inbox_draft_from_mail, sanitize_mail_dir_segment,
-    save_agent_mail_state, ActionReceipt, AgentLoop, ApprovalDecision, ApprovalHandler,
-    ApprovalRequest, ConfiguredHarnessRuntime, ContextServiceDescriptor, DeliveryPosture,
-    FeedTransport, Genome, GlobalMemoryStore, GoalToolService, MailAdmissionOutcome,
+    save_agent_mail_state, save_feishu_state, ActionReceipt, AgentLoop, ApprovalDecision,
+    ApprovalHandler, ApprovalRequest, ConfiguredHarnessRuntime, ContextServiceDescriptor,
+    DeliveryPosture, FeedTransport, FeishuAdmissionOutcome, FeishuCommandKind,
+    FeishuEgressTransport, FeishuIngressTransport, FeishuOutboundReply, FeishuRejectReason,
+    FeishuState, Genome, GlobalMemoryStore, GoalToolService, MailAdmissionOutcome,
     MailAttachmentRef, MailCommandKind, MailEgressTransport, MailIngressTransport,
-    MailRejectReason, MemoryStore, OutboundMailReport,
-    Provider, RuntimeContextSources, RuntimeHostBindings, Session, SessionGrants, TaskCategory,
-    UserQuestionHandler, UserQuestionRequest,
+    MailRejectReason, MemoryStore, OutboundMailReport, Provider, RuntimeContextSources,
+    RuntimeHostBindings, Session, SessionGrants, TaskCategory, UserQuestionHandler,
+    UserQuestionRequest,
 };
 use wcx_protocol::{
     ClientRequest, ExecutionMode, GoalActivation, GoalBlockReason, GoalPhase, GoalRef, GoalView,
@@ -43,6 +46,7 @@ use wcx_thread_store::{default_thread_store_path, JsonThreadStore};
 
 use crate::args::Args;
 use crate::cli_app::attach_mcp;
+use crate::feishu_transport::LarkCliTransport;
 use crate::mail_transport::LiveMailTransport;
 use crate::runtime_support::runtime_profile_for_args;
 use crate::{PLAN_MODE_NOTE, SYSTEM_PROMPT};
@@ -244,6 +248,13 @@ pub(crate) struct DaemonCycleReport {
     pub mail_drafts_resolved: usize,
     pub mail_reports_sent: usize,
     pub mail_errors: Vec<String>,
+    pub feishu_received: usize,
+    pub feishu_admitted: usize,
+    pub feishu_rejected_security: usize,
+    pub feishu_commands_executed: usize,
+    pub feishu_drafts_resolved: usize,
+    pub feishu_replies_sent: usize,
+    pub feishu_errors: Vec<String>,
 }
 
 pub(crate) async fn run_daemon(args: &Args, base_cfg: &Config) -> i32 {
@@ -280,14 +291,27 @@ pub(crate) async fn run_daemon(args: &Args, base_cfg: &Config) -> i32 {
         .as_ref()
         .map(|t| (&base_cfg.agent_mail, t as &dyn MailIngressTransport, t as &dyn MailEgressTransport));
 
+    let feishu_transport = base_cfg
+        .feishu
+        .enabled
+        .then(|| LarkCliTransport::new(base_cfg.feishu.clone()));
+    let feishu_io = feishu_transport.as_ref().map(|t| {
+        (
+            &base_cfg.feishu,
+            t as &dyn FeishuIngressTransport,
+            t as &dyn FeishuEgressTransport,
+        )
+    });
+
     if args.daemon_once {
-        match run_daemon_cycle_with_mail(
+        match run_daemon_cycle_with_channels(
             &app_server,
             args,
             workspace_filter.as_deref(),
             extra_workspace.as_deref(),
             &CliReqwestFeedTransport,
             mail_io,
+            feishu_io,
             daemon_now_millis(),
             None,
         )
@@ -328,34 +352,55 @@ pub(crate) async fn run_daemon(args: &Args, base_cfg: &Config) -> i32 {
         let _mail_watch_guard = mail_transport
             .as_ref()
             .and_then(|t| t.spawn_watch_listener(mail_wake_tx));
-        if _mail_watch_guard.is_some() {
+        let mut has_mail_watch = _mail_watch_guard.is_some();
+        if has_mail_watch {
             eprintln!("[wcx-daemon] agently-cli +watch real-time mail listener active.");
         }
+
+        let (feishu_wake_tx, mut feishu_wake_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+        let _feishu_watch_guard = feishu_transport
+            .as_ref()
+            .and_then(|t| t.spawn_watch_listener(feishu_wake_tx));
+        let mut has_feishu_watch = _feishu_watch_guard.is_some();
+        if has_feishu_watch {
+            eprintln!("[wcx-daemon] lark-cli Feishu real-time listener active.");
+        }
+
         let mut ticker = tokio::time::interval(Duration::from_secs(interval_secs));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut first_tick = true;
         loop {
-            let force_mail_poll = tokio::select! {
-                _ = ticker.tick() => false,
-                recv = mail_wake_rx.recv() => {
-                    if recv.is_none() {
-                        ticker.tick().await;
-                        false
-                    } else {
+            let (force_mail_poll, _force_feishu_poll) = tokio::select! {
+                _ = ticker.tick() => (false, false),
+                recv = mail_wake_rx.recv(), if has_mail_watch => {
+                    if recv.is_some() {
                         // Coalesce burst watch events into one cycle.
                         while mail_wake_rx.try_recv().is_ok() {}
-                        true
+                        (true, false)
+                    } else {
+                        has_mail_watch = false;
+                        (false, false)
+                    }
+                }
+                recv = feishu_wake_rx.recv(), if has_feishu_watch => {
+                    if recv.is_some() {
+                        while feishu_wake_rx.try_recv().is_ok() {}
+                        (false, true)
+                    } else {
+                        has_feishu_watch = false;
+                        (false, false)
                     }
                 }
             };
             let now_ms = daemon_now_millis();
-            match run_daemon_cycle_with_mail_opts(
+            match run_daemon_cycle_with_channels_opts(
                 &app_server,
                 args,
                 workspace_filter.as_deref(),
                 extra_workspace.as_deref(),
                 &CliReqwestFeedTransport,
                 mail_io,
+                feishu_io,
                 now_ms,
                 force_mail_poll,
                 None,
@@ -372,7 +417,11 @@ pub(crate) async fn run_daemon(args: &Args, base_cfg: &Config) -> i32 {
                         || report.mail_admitted > 0
                         || report.mail_rejected_security > 0
                         || report.mail_reports_sent > 0
-                        || !report.mail_errors.is_empty();
+                        || !report.mail_errors.is_empty()
+                        || report.feishu_admitted > 0
+                        || report.feishu_rejected_security > 0
+                        || report.feishu_replies_sent > 0
+                        || !report.feishu_errors.is_empty();
                     if has_activity {
                         eprintln!("{}", format_daemon_cycle_report(&report));
                     }
@@ -427,13 +476,46 @@ pub(crate) async fn run_daemon_cycle_with_mail(
     now_ms: i64,
     provider_override: Option<ProviderFactoryOverride<'_>>,
 ) -> Result<DaemonCycleReport, String> {
-    run_daemon_cycle_with_mail_opts(
+    run_daemon_cycle_with_channels_opts(
         app_server,
         args,
         workspace_filter,
         extra_connector_workspace,
         transport,
         mail_io,
+        None,
+        now_ms,
+        false,
+        provider_override,
+    )
+    .await
+}
+
+/// Same as [`run_daemon_cycle_with_mail`] with optional Feishu (`lark-cli`) real-time channel.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_daemon_cycle_with_channels(
+    app_server: &Arc<AppServer<JsonThreadStore>>,
+    args: &Args,
+    workspace_filter: Option<&Path>,
+    extra_connector_workspace: Option<&Path>,
+    transport: &dyn FeedTransport,
+    mail_io: Option<(&AgentMailConfig, &dyn MailIngressTransport, &dyn MailEgressTransport)>,
+    feishu_io: Option<(
+        &FeishuConfig,
+        &dyn FeishuIngressTransport,
+        &dyn FeishuEgressTransport,
+    )>,
+    now_ms: i64,
+    provider_override: Option<ProviderFactoryOverride<'_>>,
+) -> Result<DaemonCycleReport, String> {
+    run_daemon_cycle_with_channels_opts(
+        app_server,
+        args,
+        workspace_filter,
+        extra_connector_workspace,
+        transport,
+        mail_io,
+        feishu_io,
         now_ms,
         false,
         provider_override,
@@ -442,13 +524,18 @@ pub(crate) async fn run_daemon_cycle_with_mail(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn run_daemon_cycle_with_mail_opts(
+async fn run_daemon_cycle_with_channels_opts(
     app_server: &Arc<AppServer<JsonThreadStore>>,
     args: &Args,
     workspace_filter: Option<&Path>,
     extra_connector_workspace: Option<&Path>,
     transport: &dyn FeedTransport,
     mail_io: Option<(&AgentMailConfig, &dyn MailIngressTransport, &dyn MailEgressTransport)>,
+    feishu_io: Option<(
+        &FeishuConfig,
+        &dyn FeishuIngressTransport,
+        &dyn FeishuEgressTransport,
+    )>,
     now_ms: i64,
     force_mail_poll: bool,
     provider_override: Option<ProviderFactoryOverride<'_>>,
@@ -534,6 +621,29 @@ async fn run_daemon_cycle_with_mail_opts(
                     egress,
                     now_ms,
                     force_mail_poll,
+                    &mut report,
+                    provider_override,
+                )
+                .await;
+            }
+        }
+    }
+
+    if let Some((feishu_cfg, ingress, egress)) = feishu_io {
+        if feishu_cfg.enabled {
+            let feishu_workspace = workspace_filter
+                .or(extra_connector_workspace)
+                .or_else(|| workspaces.first().map(PathBuf::as_path))
+                .map(Path::to_path_buf);
+            if let Some(feishu_ws) = feishu_workspace {
+                process_feishu_cycle(
+                    app_server,
+                    args,
+                    &feishu_ws,
+                    feishu_cfg,
+                    ingress,
+                    egress,
+                    now_ms,
                     &mut report,
                     provider_override,
                 )
@@ -1115,6 +1225,514 @@ async fn execute_mail_task(
             report
                 .mail_errors
                 .push(format!("mail report send failed: {err}"));
+        }
+    }
+}
+
+pub(crate) fn collect_new_screenshots(
+    prev_computer: Option<&Path>,
+    curr_computer: Option<PathBuf>,
+    prev_browser: Option<&Path>,
+    curr_browser: Option<PathBuf>,
+) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for (prev, curr) in [(prev_computer, curr_computer), (prev_browser, curr_browser)] {
+        if let Some(path) = curr {
+            let is_new = prev.is_none_or(|p| p != path.as_path());
+            if is_new && path.is_file() && !out.iter().any(|existing| existing == &path) {
+                out.push(path);
+            }
+        }
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn process_feishu_cycle(
+    app_server: &Arc<AppServer<JsonThreadStore>>,
+    args: &Args,
+    feishu_ws: &Path,
+    feishu_cfg: &FeishuConfig,
+    ingress: &dyn FeishuIngressTransport,
+    egress: &dyn FeishuEgressTransport,
+    now_ms: i64,
+    report: &mut DaemonCycleReport,
+    provider_override: Option<ProviderFactoryOverride<'_>>,
+) {
+    let messages = match ingress.drain_messages() {
+        Ok(msgs) => msgs,
+        Err(err) => {
+            let mut state = load_feishu_state(feishu_ws);
+            state.last_error = Some(err.clone());
+            let _ = save_feishu_state(feishu_ws, &state);
+            report.feishu_errors.push(format!("feishu drain failed: {err}"));
+            return;
+        }
+    };
+    if messages.is_empty() {
+        return;
+    }
+
+    let mut state = load_feishu_state(feishu_ws);
+    state.last_error = None;
+    report.feishu_received = messages.len();
+
+    let global_dir = default_global_watchcat_dir();
+    let profile = load_personal_profile(&global_dir);
+    let global_memory = GlobalMemoryStore::open(global_memory_db_path(&global_dir)).ok();
+    let feedback_mode = load_config(Overrides {
+        workspace: Some(feishu_ws.to_path_buf()),
+        ..Default::default()
+    })
+    .map(|c| c.feedback_memory)
+    .unwrap_or_else(|_| "shadow".to_string());
+
+    for msg in messages {
+        match admit_feishu_message(feishu_cfg, &state, &msg) {
+            FeishuAdmissionOutcome::Rejected { reason, .. } => {
+                if matches!(
+                    reason,
+                    FeishuRejectReason::SenderNotAllowed | FeishuRejectReason::GroupNotAllowed
+                ) {
+                    report.feishu_rejected_security += 1;
+                    state.total_rejected_security += 1;
+                }
+                let _ = save_feishu_state(feishu_ws, &state);
+            }
+            FeishuAdmissionOutcome::Admitted {
+                sender_open_id,
+                command,
+            } => {
+                state.record_seen_message(&msg.message_id);
+                state.total_admitted += 1;
+                state.last_activity_ms = now_ms;
+                state.last_sender = Some(sender_open_id);
+                let preview: String = msg.content.trim().chars().take(120).collect();
+                if !preview.is_empty() {
+                    state.last_text_preview = Some(preview);
+                }
+                let _ = save_feishu_state(feishu_ws, &state);
+                report.feishu_admitted += 1;
+
+                match command {
+                    FeishuCommandKind::DraftDecision { draft_id, decision } => {
+                        let draft_ws = state
+                            .workspace_for_draft(&draft_id)
+                            .filter(|p| p.is_dir())
+                            .unwrap_or_else(|| feishu_ws.to_path_buf());
+                        let draft_feedback_mode = load_config(Overrides {
+                            workspace: Some(draft_ws.clone()),
+                            ..Default::default()
+                        })
+                        .map(|c| c.feedback_memory)
+                        .unwrap_or_else(|_| feedback_mode.clone());
+                        match resolve_inbox_draft_from_mail(
+                            &draft_ws,
+                            &draft_feedback_mode,
+                            &draft_id,
+                            decision,
+                        ) {
+                            Ok(res) => {
+                                report.feishu_drafts_resolved += 1;
+                                state.total_drafts_resolved += 1;
+                                state.clear_chat_pending_draft(&msg.chat_id);
+                                if let Some(gm) = &global_memory {
+                                    let polarity = match res.followup_kind.as_str() {
+                                        "accepted" => Some(true),
+                                        "dismissed" => Some(false),
+                                        _ => None,
+                                    };
+                                    if let Some(accepted) = polarity {
+                                        let _ = gm.observe_procedural_habit(
+                                            &format!("feishu_draft:{}", res.channel),
+                                            &res.title,
+                                            accepted,
+                                            now_ms,
+                                        );
+                                    }
+                                }
+                                let reply = FeishuOutboundReply {
+                                    chat_id: msg.chat_id.clone(),
+                                    reply_to_message_id: Some(msg.message_id.clone()),
+                                    body_markdown: format!(
+                                        "{}\n\n[WCX-DRAFT:{}]",
+                                        res.summary, res.draft_id
+                                    ),
+                                    image_paths: Vec::new(),
+                                    draft_id_tag: Some(res.draft_id),
+                                    idempotency_key: Some(format!("wcx-fs-d-{}", msg.message_id)),
+                                };
+                                match egress.send_reply(&reply) {
+                                    Ok(_) => {
+                                        report.feishu_replies_sent += 1;
+                                        state.total_replies_sent += 1;
+                                    }
+                                    Err(err) => report
+                                        .feishu_errors
+                                        .push(format!("feishu draft reply failed: {err}")),
+                                }
+                            }
+                            Err(err) => {
+                                report.feishu_errors.push(format!(
+                                    "feishu draft resolve failed ({draft_id}): {err}"
+                                ));
+                                let err_reply = FeishuOutboundReply {
+                                    chat_id: msg.chat_id.clone(),
+                                    reply_to_message_id: Some(msg.message_id.clone()),
+                                    body_markdown: format!(
+                                        "处理草稿 {draft_id} 失败：{err}\n\n[WCX-DRAFT:{draft_id}]"
+                                    ),
+                                    image_paths: Vec::new(),
+                                    draft_id_tag: Some(draft_id),
+                                    idempotency_key: Some(format!("wcx-fs-de-{}", msg.message_id)),
+                                };
+                                if egress.send_reply(&err_reply).is_ok() {
+                                    report.feishu_replies_sent += 1;
+                                    state.total_replies_sent += 1;
+                                }
+                            }
+                        }
+                    }
+                    FeishuCommandKind::NewTask {
+                        objective,
+                        workspace_hint,
+                    } => {
+                        let target_ws = workspace_hint
+                            .as_deref()
+                            .and_then(|hint| {
+                                profile
+                                    .resolve_workspace_alias(hint)
+                                    .filter(|p| p.is_dir())
+                                    .or_else(|| {
+                                        let p = PathBuf::from(hint);
+                                        p.is_dir().then_some(p)
+                                    })
+                            })
+                            .unwrap_or_else(|| feishu_ws.to_path_buf());
+                        execute_feishu_task(
+                            app_server,
+                            args,
+                            &target_ws,
+                            feishu_cfg,
+                            None,
+                            &objective,
+                            &msg.chat_id,
+                            &msg.message_id,
+                            egress,
+                            &mut state,
+                            global_memory.as_ref(),
+                            now_ms,
+                            report,
+                            provider_override,
+                        )
+                        .await;
+                    }
+                    FeishuCommandKind::ReplyToThread {
+                        thread_id,
+                        instruction,
+                    } => {
+                        let reply_ws = ThreadId::new(thread_id.clone())
+                            .ok()
+                            .and_then(|tid| {
+                                app_server
+                                    .dispatch(ClientRequest::ThreadRead { thread_id: tid })
+                                    .ok()
+                            })
+                            .and_then(|out| match out.response.payload {
+                                ResponsePayload::Thread(t) => {
+                                    let p = PathBuf::from(t.metadata.workspace);
+                                    p.is_dir().then_some(p)
+                                }
+                                _ => None,
+                            })
+                            .unwrap_or_else(|| feishu_ws.to_path_buf());
+                        execute_feishu_task(
+                            app_server,
+                            args,
+                            &reply_ws,
+                            feishu_cfg,
+                            Some(&thread_id),
+                            &instruction,
+                            &msg.chat_id,
+                            &msg.message_id,
+                            egress,
+                            &mut state,
+                            global_memory.as_ref(),
+                            now_ms,
+                            report,
+                            provider_override,
+                        )
+                        .await;
+                    }
+                }
+                let _ = save_feishu_state(feishu_ws, &state);
+            }
+        }
+    }
+    let _ = save_feishu_state(feishu_ws, &state);
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_feishu_task(
+    app_server: &Arc<AppServer<JsonThreadStore>>,
+    args: &Args,
+    workspace: &Path,
+    feishu_cfg: &FeishuConfig,
+    existing_thread: Option<&str>,
+    prompt: &str,
+    chat_id: &str,
+    origin_message_id: &str,
+    egress: &dyn FeishuEgressTransport,
+    state: &mut FeishuState,
+    global_memory: Option<&GlobalMemoryStore>,
+    now_ms: i64,
+    report: &mut DaemonCycleReport,
+    provider_override: Option<ProviderFactoryOverride<'_>>,
+) {
+    let thread_id = existing_thread
+        .and_then(|raw| ThreadId::new(raw.to_string()).ok())
+        .filter(|tid| {
+            app_server
+                .dispatch(ClientRequest::ThreadRead {
+                    thread_id: tid.clone(),
+                })
+                .is_ok()
+        });
+    let thread_id = match thread_id {
+        Some(tid) => tid,
+        None => {
+            let Ok(tid) = ThreadId::new(format!("feishu-{}", new_session_id())) else {
+                report
+                    .feishu_errors
+                    .push("failed to allocate feishu thread id".into());
+                return;
+            };
+            let title: String = prompt.trim().chars().take(60).collect();
+            if let Err(err) = app_server.dispatch(ClientRequest::ThreadCreate {
+                thread_id: Some(tid.clone()),
+                workspace: workspace.to_string_lossy().to_string(),
+                title: if title.is_empty() {
+                    "Feishu Task".to_string()
+                } else {
+                    title
+                },
+                harness_profile: "full".to_string(),
+            }) {
+                report
+                    .feishu_errors
+                    .push(format!("failed to create feishu thread: {err}"));
+                return;
+            }
+            tid
+        }
+    };
+
+    let Ok(turn_id) = TurnId::new(format!("feishu-turn-{}", new_session_id())) else {
+        report
+            .feishu_errors
+            .push("failed to allocate feishu turn id".into());
+        return;
+    };
+    if let Err(err) = app_server.dispatch(ClientRequest::TurnStart {
+        thread_id: thread_id.clone(),
+        turn_id: turn_id.clone(),
+        execution_mode: ExecutionMode::Agent,
+    }) {
+        report
+            .feishu_errors
+            .push(format!("failed to start feishu turn: {err}"));
+        return;
+    }
+    if let Ok(item_id) = ItemId::new(format!("user-{}", new_session_id())) {
+        let _ = app_server.dispatch(ClientRequest::ItemAppend {
+            thread_id: thread_id.clone(),
+            turn_id: turn_id.clone(),
+            item: ThreadItem::UserMessage {
+                id: item_id,
+                text: prompt.to_string(),
+            },
+        });
+    }
+
+    let harness_profile = read_thread_harness_profile(app_server.as_ref(), &thread_id);
+    let seed_messages = read_goal_seed_messages(app_server.as_ref(), &thread_id, &turn_id);
+    let (mut agent, cfg) = match build_daemon_agent(
+        args,
+        workspace,
+        &thread_id,
+        &harness_profile,
+        seed_messages,
+        app_server.clone(),
+        provider_override,
+    )
+    .await
+    {
+        Ok(built) => built,
+        Err(err) => {
+            let _ = app_server.dispatch(ClientRequest::TurnComplete {
+                thread_id: thread_id.clone(),
+                turn_id,
+                status: TurnStatus::Failed,
+                error: Some(err.clone()),
+                usage: Default::default(),
+            });
+            report
+                .feishu_errors
+                .push(format!("failed to build agent for feishu task: {err}"));
+            return;
+        }
+    };
+
+    let prev_computer_shot = agent
+        .tools
+        .ctx
+        .computer_service
+        .as_ref()
+        .and_then(|s| s.last_observation())
+        .map(|o| o.screenshot_path);
+    let prev_browser_shot = agent
+        .tools
+        .ctx
+        .browser_service
+        .as_ref()
+        .and_then(|s| s.last_observation())
+        .and_then(|o| o.screenshot_path);
+
+    let result = agent.run_turn(json!(prompt), None).await;
+
+    let image_paths = if feishu_cfg.send_screenshots {
+        let curr_computer_shot = agent
+            .tools
+            .ctx
+            .computer_service
+            .as_ref()
+            .and_then(|s| s.last_observation())
+            .map(|o| o.screenshot_path);
+        let curr_browser_shot = agent
+            .tools
+            .ctx
+            .browser_service
+            .as_ref()
+            .and_then(|s| s.last_observation())
+            .and_then(|o| o.screenshot_path);
+        collect_new_screenshots(
+            prev_computer_shot.as_deref(),
+            curr_computer_shot,
+            prev_browser_shot.as_deref(),
+            curr_browser_shot,
+        )
+    } else {
+        Vec::new()
+    };
+
+    let staged_draft_ids: Vec<String> = agent
+        .tools
+        .ctx
+        .staged_receipts
+        .borrow()
+        .iter()
+        .filter_map(|receipt| match receipt {
+            ActionReceipt::DraftStaged { draft_id, .. } => Some(draft_id.clone()),
+            _ => None,
+        })
+        .collect();
+    let estimated_cost = agent.estimated_cost(&result);
+    let turn_status = if result.stop_reason == "completed" {
+        TurnStatus::Completed
+    } else {
+        TurnStatus::Failed
+    };
+
+    if let Ok(item_id) = ItemId::new(format!("assistant-{}", new_session_id())) {
+        let _ = app_server.dispatch(ClientRequest::ItemAppend {
+            thread_id: thread_id.clone(),
+            turn_id: turn_id.clone(),
+            item: ThreadItem::AssistantMessage {
+                id: item_id,
+                text: result.final_text.clone(),
+                model: Some(cfg.model.clone()),
+                confirmed_model: None,
+            },
+        });
+    }
+    let _ = app_server.dispatch(ClientRequest::ThreadModelContextReplace {
+        thread_id: thread_id.clone(),
+        messages: agent.session.full_messages(),
+    });
+    let _ = app_server.dispatch(ClientRequest::TurnComplete {
+        thread_id: thread_id.clone(),
+        turn_id,
+        status: turn_status,
+        error: (result.stop_reason != "completed").then(|| result.stop_reason.clone()),
+        usage: ProtocolTurnUsage {
+            tokens: result.usage,
+            estimated_cost: estimated_cost.as_ref().map(|(_, cost)| *cost),
+            currency: estimated_cost.map(|(currency, _)| currency),
+        },
+    });
+    report.feishu_commands_executed += 1;
+
+    if let Some(gm) = global_memory {
+        let ep_title: String = prompt.trim().chars().take(48).collect();
+        let _ = gm.record_episodic(
+            &format!(
+                "飞书任务「{ep_title}」执行状态：{}（暂存草稿 {} 份）",
+                result.stop_reason,
+                staged_draft_ids.len()
+            ),
+            14,
+            now_ms,
+        );
+    }
+
+    let first_draft_id = staged_draft_ids.first().cloned();
+    for did in &staged_draft_ids {
+        state.bind_draft_workspace(did, workspace);
+    }
+    let mut body_lines = vec![result.final_text.trim().to_string()];
+    if !staged_draft_ids.is_empty() {
+        body_lines.push(String::new());
+        body_lines.push("---".to_string());
+        let draft_tag = first_draft_id
+            .as_deref()
+            .map(|id| format!(" [WCX-DRAFT:{id}]"))
+            .unwrap_or_default();
+        body_lines.push(format!(
+            "已暂存 {} 份待确认草稿：{}{}。直接回复“同意”或“忽略 [原因]”即可结算。",
+            staged_draft_ids.len(),
+            staged_draft_ids.join(", "),
+            draft_tag
+        ));
+    }
+
+    let outbound = FeishuOutboundReply {
+        chat_id: chat_id.to_string(),
+        reply_to_message_id: Some(origin_message_id.to_string()),
+        body_markdown: body_lines.join("\n"),
+        image_paths,
+        draft_id_tag: first_draft_id.clone(),
+        idempotency_key: Some(format!("wcx-fs-{origin_message_id}")),
+    };
+    state.bind_chat_thread(chat_id, thread_id.as_str());
+    state.bind_message_thread(origin_message_id, thread_id.as_str());
+    match egress.send_reply(&outbound) {
+        Ok(out_msg_id) => {
+            report.feishu_replies_sent += 1;
+            state.total_replies_sent += 1;
+            state.last_activity_ms = now_ms;
+            state.bind_message_thread(&out_msg_id, thread_id.as_str());
+            if let Some(did) = first_draft_id {
+                state.bind_message_draft(&out_msg_id, &did);
+                state.set_chat_pending_draft(chat_id, &did);
+            }
+        }
+        Err(err) => {
+            report
+                .feishu_errors
+                .push(format!("feishu reply send failed: {err}"));
+            if let Some(did) = first_draft_id {
+                state.set_chat_pending_draft(chat_id, &did);
+            }
         }
     }
 }
@@ -1740,7 +2358,7 @@ fn daemon_now_millis() -> i64 {
 
 pub(crate) fn format_daemon_cycle_report(report: &DaemonCycleReport) -> String {
     let mut lines = vec![format!(
-        "[wcx-daemon] eligible_goals={} newly_armed={} connectors_polled={}/{} events_emitted={} wakes_planned={} wakes_executed={} suppressed={} failed={} mail(polled={},admitted={},blocked={},exec={},drafts={},sent={})",
+        "[wcx-daemon] eligible_goals={} newly_armed={} connectors_polled={}/{} events_emitted={} wakes_planned={} wakes_executed={} suppressed={} failed={} mail(polled={},admitted={},blocked={},exec={},drafts={},sent={}) feishu(recv={},admitted={},blocked={},exec={},drafts={},sent={})",
         report.eligible_goals,
         report.newly_armed_goals,
         report.polled_connectors,
@@ -1756,12 +2374,21 @@ pub(crate) fn format_daemon_cycle_report(report: &DaemonCycleReport) -> String {
         report.mail_commands_executed,
         report.mail_drafts_resolved,
         report.mail_reports_sent,
+        report.feishu_received,
+        report.feishu_admitted,
+        report.feishu_rejected_security,
+        report.feishu_commands_executed,
+        report.feishu_drafts_resolved,
+        report.feishu_replies_sent,
     )];
     for err in &report.connector_errors {
         lines.push(format!("  connector_error: {err}"));
     }
     for err in &report.mail_errors {
         lines.push(format!("  mail_error: {err}"));
+    }
+    for err in &report.feishu_errors {
+        lines.push(format!("  feishu_error: {err}"));
     }
     for wake in &report.executed_wakes {
         lines.push(format!(

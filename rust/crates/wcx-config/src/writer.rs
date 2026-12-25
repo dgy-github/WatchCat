@@ -90,9 +90,9 @@ pub fn dump_watchcat_toml(values: &HashMap<&str, &str>) -> String {
 /// Merge *updates* into the file at *path* and write it back.
 ///
 /// Existing scalar values and structured TOML tables (`[feedback]`, `[profiles]`,
-/// `[[hooks]]`, `[agent_mail]`, `[browser]`, `[computer]`, etc.) are preserved.
+/// `[[hooks]]`, `[agent_mail]`, `[browser]`, `[computer]`, `[feishu]`, etc.) are preserved.
 /// Scalar keys in [`WRITABLE_KEYS`] and dotted keys under `agent_mail.*`,
-/// `browser.*`, and `computer.*` are updated; unknown keys are ignored.
+/// `browser.*`, `computer.*`, and `feishu.*` are updated; unknown keys are ignored.
 pub fn write_watchcat_config(
     updates: &HashMap<&str, &str>,
     path: &Path,
@@ -190,7 +190,8 @@ fn apply_structured_section_updates(
         match (section, field) {
             ("agent_mail", "enabled" | "require_spf_dkim" | "allow_third_party_send")
             | ("browser", "enabled")
-            | ("computer", "enabled" | "require_approval") => {
+            | ("computer", "enabled" | "require_approval")
+            | ("feishu", "enabled" | "allow_group_mentions" | "send_screenshots") => {
                 if let Ok(b) = val.parse::<bool>() {
                     ensure_table(extra_tables, section)
                         .insert(field.to_string(), toml::Value::Boolean(b));
@@ -220,13 +221,24 @@ fn apply_structured_section_updates(
                         .insert(field.to_string(), toml::Value::String(stored));
                 }
             }
-            ("browser", "profile_dir" | "downloads_dir") | ("computer", "evidence_dir") => {
+            ("browser", "profile_dir" | "downloads_dir")
+            | ("computer", "evidence_dir")
+            | ("feishu", "cli_bin") => {
                 let table = ensure_table(extra_tables, section);
                 if val.is_empty() {
                     table.remove(field);
                 } else {
                     table.insert(field.to_string(), toml::Value::String(val.to_string()));
                 }
+            }
+            ("feishu", "allowed_open_ids") => {
+                let items: Vec<toml::Value> = val
+                    .split([',', '\n', '\r'])
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                    .map(|s| toml::Value::String(s.to_string()))
+                    .collect();
+                ensure_table(extra_tables, section).insert(field.to_string(), toml::Value::Array(items));
             }
             ("agent_mail", "allowed_senders")
             | (
@@ -492,6 +504,62 @@ command = "echo ok"
         assert_eq!(cfg.computer.blocked_title_patterns, vec!["机密控制台"]);
         assert_eq!(cfg.computer.physical_preempt_ms, 2_500);
         assert!(cfg.computer.require_approval);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn write_round_trips_feishu_section_preserving_open_id_case() {
+        let tmp = unique_temp_dir("wcx_writer_test_feishu_section");
+        let target = tmp.join("config.toml");
+        write_watchcat_config(
+            &map(&[
+                ("api_key", "sk-test"),
+                ("feishu.enabled", "true"),
+                ("feishu.allowed_open_ids", "ou_AbC123, ou_452617ab23fd3bf8dd77fc36f9ca801a"),
+                ("feishu.allow_group_mentions", "true"),
+                ("feishu.send_screenshots", "false"),
+                ("feishu.cli_bin", "C:\\tools\\lark-cli.cmd"),
+            ]),
+            &target,
+        )
+        .unwrap();
+
+        let paths = crate::ConfigPaths {
+            deepseek: tmp.join("nope-ds.toml"),
+            codex: tmp.join("nope-cx.toml"),
+            watchcat: target.clone(),
+        };
+        let cfg = crate::loader::load_config_impl(
+            crate::Overrides {
+                workspace: Some(tmp.clone()),
+                ..Default::default()
+            },
+            &paths,
+            &HashMap::new(),
+        )
+        .unwrap();
+        cfg.validate().unwrap();
+        assert!(cfg.feishu.enabled);
+        assert_eq!(
+            cfg.feishu.allowed_open_ids,
+            vec!["ou_AbC123", "ou_452617ab23fd3bf8dd77fc36f9ca801a"]
+        );
+        assert!(cfg.feishu.allow_group_mentions);
+        assert!(!cfg.feishu.send_screenshots);
+        assert_eq!(cfg.feishu.cli_bin, "C:\\tools\\lark-cli.cmd");
+
+        // Clearing cli_bin removes the key.
+        write_watchcat_config(&map(&[("feishu.cli_bin", "")]), &target).unwrap();
+        let cfg2 = crate::loader::load_config_impl(
+            crate::Overrides {
+                workspace: Some(tmp.clone()),
+                ..Default::default()
+            },
+            &paths,
+            &HashMap::new(),
+        )
+        .unwrap();
+        assert!(cfg2.feishu.cli_bin.is_empty());
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

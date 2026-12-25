@@ -11,6 +11,7 @@ mod args;
 mod cli_app;
 mod command_support;
 mod daemon;
+mod feishu_transport;
 mod mail_transport;
 mod runner;
 mod runtime_support;

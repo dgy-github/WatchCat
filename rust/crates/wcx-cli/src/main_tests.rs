@@ -1410,4 +1410,277 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(root);
     }
+
+    #[tokio::test]
+    async fn daemon_feishu_channel_filters_strangers_runs_task_with_screenshot_and_resolves_draft() {
+        use async_trait::async_trait;
+        use std::sync::Mutex;
+        use wcx_config::FeishuConfig;
+        use wcx_core::{
+            FeishuEgressTransport, FeishuInboundMessage, FeishuIngressTransport,
+            FeishuOutboundReply, LocalOnlyFeedTransport,
+        };
+        use wcx_provider::ModelResponse;
+
+        struct MockFeishuIngress(Mutex<Vec<FeishuInboundMessage>>);
+        impl FeishuIngressTransport for MockFeishuIngress {
+            fn drain_messages(&self) -> Result<Vec<FeishuInboundMessage>, String> {
+                Ok(std::mem::take(&mut *self.0.lock().unwrap()))
+            }
+        }
+        struct RecordingFeishuEgress(Mutex<Vec<FeishuOutboundReply>>);
+        impl FeishuEgressTransport for RecordingFeishuEgress {
+            fn send_reply(&self, reply: &FeishuOutboundReply) -> Result<String, String> {
+                let mut guard = self.0.lock().unwrap();
+                let id = format!("om_bot_reply_{}", guard.len() + 1);
+                guard.push(reply.clone());
+                Ok(id)
+            }
+        }
+        struct FeishuMockProvider {
+            seen: Arc<Mutex<Vec<String>>>,
+        }
+        #[async_trait(?Send)]
+        impl wcx_core::Provider for FeishuMockProvider {
+            fn model(&self) -> &str {
+                "feishu-mock"
+            }
+            async fn chat(
+                &self,
+                messages: &[serde_json::Value],
+                _tools: &[serde_json::Value],
+                _reasoning: Option<&str>,
+            ) -> ModelResponse {
+                if let Some(last_user) = messages
+                    .iter()
+                    .rev()
+                    .find(|m| m["role"] == "user")
+                    .and_then(|m| m["content"].as_str())
+                {
+                    self.seen.lock().unwrap().push(last_user.to_string());
+                }
+                ModelResponse {
+                    content: "飞书任务已完成。".into(),
+                    ..Default::default()
+                }
+            }
+        }
+
+        let root = std::env::temp_dir().join(format!(
+            "wcx-daemon-feishu-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(root.join(".wcx").join("inbox")).unwrap();
+        let shot_path = root.join("dobs-1.png");
+        let browser_shot_path = root.join("bobs-1.png");
+        std::fs::write(&shot_path, b"png").unwrap();
+        std::fs::write(&browser_shot_path, b"png").unwrap();
+
+        // Verify screenshot collector keeps only new existing files and deduplicates.
+        let collected = crate::daemon::collect_new_screenshots(
+            Some(shot_path.as_path()),
+            Some(shot_path.clone()),
+            None,
+            Some(browser_shot_path.clone()),
+        );
+        assert_eq!(collected, vec![browser_shot_path.clone()]);
+        let collected_both = crate::daemon::collect_new_screenshots(
+            None,
+            Some(shot_path.clone()),
+            None,
+            Some(shot_path.clone()),
+        );
+        assert_eq!(collected_both, vec![shot_path.clone()]);
+
+        let store_path = root.join("threads.json");
+        let daemon_server = Arc::new(AppServer::new(
+            Arc::new(JsonThreadStore::open(&store_path).unwrap()),
+            || 1_798_100_000_000,
+        ));
+        let daemon_args = Args {
+            daemon: true,
+            daemon_once: true,
+            workspace: Some(root.clone()),
+            ..Default::default()
+        };
+        let feishu_cfg = FeishuConfig {
+            enabled: true,
+            allowed_open_ids: vec!["ou_owner_ok".into()],
+            allow_group_mentions: false,
+            send_screenshots: true,
+            cli_bin: String::new(),
+        };
+        let ingress = MockFeishuIngress(Mutex::new(vec![
+            FeishuInboundMessage {
+                message_id: "om_bot_loop".into(),
+                chat_id: "oc_p2p".into(),
+                chat_type: "p2p".into(),
+                sender_id: "ou_owner_ok".into(),
+                sender_type: "bot".into(),
+                message_type: "text".into(),
+                content: "self".into(),
+                root_id: None,
+                reply_to: None,
+                thread_id: None,
+                mentions: Vec::new(),
+                received_at_ms: 1_798_100_000_000,
+            },
+            FeishuInboundMessage {
+                message_id: "om_stranger".into(),
+                chat_id: "oc_p2p".into(),
+                chat_type: "p2p".into(),
+                sender_id: "ou_evil".into(),
+                sender_type: "user".into(),
+                message_type: "text".into(),
+                content: "steal files".into(),
+                root_id: None,
+                reply_to: None,
+                thread_id: None,
+                mentions: Vec::new(),
+                received_at_ms: 1_798_100_001_000,
+            },
+            FeishuInboundMessage {
+                message_id: "om_owner_1".into(),
+                chat_id: "oc_p2p".into(),
+                chat_type: "p2p".into(),
+                sender_id: "ou_owner_ok".into(),
+                sender_type: "user".into(),
+                message_type: "text".into(),
+                content: "帮我检查桌面".into(),
+                root_id: None,
+                reply_to: None,
+                thread_id: None,
+                mentions: Vec::new(),
+                received_at_ms: 1_798_100_002_000,
+            },
+        ]));
+        let egress = RecordingFeishuEgress(Mutex::new(Vec::new()));
+        let seen_prompts = Arc::new(Mutex::new(Vec::new()));
+        let seen_clone = seen_prompts.clone();
+        let make_provider = move |_cfg: &wcx_config::Config| -> Box<dyn wcx_core::Provider> {
+            Box::new(FeishuMockProvider {
+                seen: seen_clone.clone(),
+            })
+        };
+
+        let c1 = crate::daemon::run_daemon_cycle_with_channels(
+            &daemon_server,
+            &daemon_args,
+            Some(&root),
+            Some(&root),
+            &LocalOnlyFeedTransport,
+            None,
+            Some((&feishu_cfg, &ingress, &egress)),
+            1_798_100_005_000,
+            Some(&make_provider),
+        )
+        .await
+        .unwrap();
+        assert_eq!(c1.feishu_received, 3);
+        assert_eq!(c1.feishu_rejected_security, 1);
+        assert_eq!(c1.feishu_admitted, 1);
+        assert_eq!(c1.feishu_commands_executed, 1);
+        assert_eq!(c1.feishu_replies_sent, 1);
+        assert_eq!(egress.0.lock().unwrap().len(), 1);
+        assert_eq!(
+            egress.0.lock().unwrap()[0].reply_to_message_id.as_deref(),
+            Some("om_owner_1")
+        );
+
+        let state_after_1 = wcx_core::load_feishu_state(&root);
+        let thread_id = state_after_1
+            .chat_to_thread
+            .get("oc_p2p")
+            .cloned()
+            .expect("P2P chat should bind to thread");
+
+        // Stage a draft and bind it to the P2P chat, then send follow-up + approval.
+        let draft_id = "draft-fs-1";
+        std::fs::write(
+            root.join(".wcx").join("inbox").join(format!("{draft_id}.json")),
+            serde_json::json!({
+                "draftId": draft_id,
+                "channel": "feishu",
+                "title": "飞书测试草稿",
+                "targetRef": "oc_p2p",
+                "body": "测试正文",
+                "draftHash": "abc123",
+                "charLen": 4,
+                "createdAtMs": 1_798_100_006_000i64,
+                "status": "pending_review"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mut st = state_after_1;
+        st.set_chat_pending_draft("oc_p2p", draft_id);
+        st.bind_draft_workspace(draft_id, &root);
+        wcx_core::save_feishu_state(&root, &st).unwrap();
+
+        ingress.0.lock().unwrap().extend([
+            FeishuInboundMessage {
+                message_id: "om_owner_2".into(),
+                chat_id: "oc_p2p".into(),
+                chat_type: "p2p".into(),
+                sender_id: "ou_owner_ok".into(),
+                sender_type: "user".into(),
+                message_type: "text".into(),
+                content: "再看下日志".into(),
+                root_id: None,
+                reply_to: None,
+                thread_id: None,
+                mentions: Vec::new(),
+                received_at_ms: 1_798_100_010_000,
+            },
+            FeishuInboundMessage {
+                message_id: "om_owner_3".into(),
+                chat_id: "oc_p2p".into(),
+                chat_type: "p2p".into(),
+                sender_id: "ou_owner_ok".into(),
+                sender_type: "user".into(),
+                message_type: "text".into(),
+                content: "同意".into(),
+                root_id: None,
+                reply_to: None,
+                thread_id: None,
+                mentions: Vec::new(),
+                received_at_ms: 1_798_100_011_000,
+            },
+        ]);
+
+        let c2 = crate::daemon::run_daemon_cycle_with_channels(
+            &daemon_server,
+            &daemon_args,
+            Some(&root),
+            Some(&root),
+            &LocalOnlyFeedTransport,
+            None,
+            Some((&feishu_cfg, &ingress, &egress)),
+            1_798_100_015_000,
+            Some(&make_provider),
+        )
+        .await
+        .unwrap();
+        assert_eq!(c2.feishu_admitted, 2);
+        assert_eq!(c2.feishu_commands_executed, 1);
+        assert_eq!(c2.feishu_drafts_resolved, 1);
+        assert_eq!(c2.feishu_replies_sent, 2);
+
+        let state_after_2 = wcx_core::load_feishu_state(&root);
+        assert_eq!(
+            state_after_2.chat_to_thread.get("oc_p2p").map(String::as_str),
+            Some(thread_id.as_str())
+        );
+        assert!(!state_after_2.chat_to_pending_draft.contains_key("oc_p2p"));
+        let saved: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(root.join(".wcx").join("inbox").join(format!("{draft_id}.json"))).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(saved["status"], "accepted");
+
+        let _ = std::fs::remove_dir_all(root);
+    }
 }

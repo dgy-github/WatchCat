@@ -915,3 +915,75 @@ require_approval = true
     assert!(!cfg_env.computer.require_approval);
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn feishu_parses_toml_and_env_overrides_preserving_open_id_case() {
+    let default_cfg = Config::default();
+    assert!(!default_cfg.feishu.enabled);
+    assert!(!default_cfg.feishu.allow_group_mentions);
+    assert!(default_cfg.feishu.send_screenshots);
+    assert!(default_cfg.feishu.allowed_open_ids.is_empty());
+
+    let tmp = unique_temp_dir("wcx_config_test_feishu");
+    let nano = tmp.join("nano.toml");
+    write(
+        &nano,
+        r#"
+api_key = "sk-test"
+[feishu]
+enabled = true
+allowed_open_ids = ["ou_AbC123", "ou_452617ab23fd3bf8dd77fc36f9ca801a"]
+allow_group_mentions = true
+send_screenshots = false
+cli_bin = "lark-cli.cmd"
+"#,
+    );
+    let paths = ConfigPaths {
+        deepseek: tmp.join("nope.toml"),
+        codex: tmp.join("nope-codex.toml"),
+        watchcat: nano,
+    };
+    let cfg = load_config_impl(
+        Overrides {
+            workspace: Some(tmp.clone()),
+            ..Default::default()
+        },
+        &paths,
+        &empty_env(),
+    )
+    .unwrap();
+    cfg.validate().unwrap();
+    assert!(cfg.feishu.enabled);
+    assert_eq!(
+        cfg.feishu.allowed_open_ids,
+        vec!["ou_AbC123", "ou_452617ab23fd3bf8dd77fc36f9ca801a"]
+    );
+    assert!(cfg.feishu.allow_group_mentions);
+    assert!(!cfg.feishu.send_screenshots);
+    assert_eq!(cfg.feishu.cli_bin, "lark-cli.cmd");
+
+    let mut env = empty_env();
+    env.insert("WCX_FEISHU_ENABLED".into(), "false".into());
+    env.insert(
+        "WCX_FEISHU_ALLOWED_OPEN_IDS".into(),
+        "ou_EnvOne, ou_EnvTwo".into(),
+    );
+    env.insert("WCX_FEISHU_ALLOW_GROUP_MENTIONS".into(), "false".into());
+    env.insert("WCX_FEISHU_SEND_SCREENSHOTS".into(), "true".into());
+    env.insert("WCX_FEISHU_CLI_BIN".into(), "custom-lark".into());
+    let cfg_env = load_config_impl(
+        Overrides {
+            workspace: Some(tmp.clone()),
+            ..Default::default()
+        },
+        &paths,
+        &env,
+    )
+    .unwrap();
+    assert!(!cfg_env.feishu.enabled);
+    assert_eq!(cfg_env.feishu.allowed_open_ids, vec!["ou_EnvOne", "ou_EnvTwo"]);
+    assert!(!cfg_env.feishu.allow_group_mentions);
+    assert!(cfg_env.feishu.send_screenshots);
+    assert_eq!(cfg_env.feishu.cli_bin, "custom-lark");
+    let _ = std::fs::remove_dir_all(&tmp);
+}

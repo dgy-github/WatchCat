@@ -28,6 +28,9 @@ pub trait BrowserToolService {
     async fn execute(&self, action: BrowserAction) -> Result<BrowserObservation, BrowserGuardError>;
     async fn list_downloads(&self) -> Result<Vec<DownloadEntry>, BrowserGuardError>;
     fn detect_sensitive(&self, obs: &BrowserObservation) -> Option<String>;
+    fn last_observation(&self) -> Option<BrowserObservation> {
+        None
+    }
 }
 
 #[async_trait(?Send)]
@@ -47,6 +50,10 @@ impl<C: BrowserController> BrowserToolService for GuardedBrowserController<C> {
     fn detect_sensitive(&self, obs: &BrowserObservation) -> Option<String> {
         self.policy()
             .detect_sensitive_page(&obs.url, &obs.title, &obs.elements)
+    }
+
+    fn last_observation(&self) -> Option<BrowserObservation> {
+        GuardedBrowserController::last_observation(self)
     }
 }
 
