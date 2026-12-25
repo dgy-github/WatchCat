@@ -433,3 +433,48 @@ Content-Type: text/plain; charset=\"UTF-8\"\r\n\
         }
     );
 }
+
+#[test]
+fn sanitize_mail_dir_segment_blocks_traversal() {
+    let safe = sanitize_mail_dir_segment("../../etc/passwd");
+    assert!(!safe.contains('/'));
+    assert!(!safe.contains('\\'));
+    assert!(!safe.contains(".."));
+    assert_eq!(sanitize_mail_dir_segment("..."), "mail");
+}
+
+#[test]
+fn format_mail_attachments_context_flags_executables_and_large_links() {
+    assert_eq!(format_mail_attachments_context(&[]), "");
+    let items = vec![
+        MailAttachmentRef {
+            filename: "report.pdf".into(),
+            content_type: "application/pdf".into(),
+            size_bytes: 1024,
+            attachment_id: Some("att_1".into()),
+            download_url: None,
+            local_path: Some(PathBuf::from("/ws/.wcx/mail_attachments/m1/report.pdf")),
+        },
+        MailAttachmentRef {
+            filename: "setup.exe".into(),
+            content_type: "application/octet-stream".into(),
+            size_bytes: 2048,
+            attachment_id: Some("att_2".into()),
+            download_url: None,
+            local_path: Some(PathBuf::from("/ws/.wcx/mail_attachments/m1/setup.exe")),
+        },
+        MailAttachmentRef {
+            filename: "archive.zip".into(),
+            content_type: "application/zip".into(),
+            size_bytes: 50_000_000,
+            attachment_id: None,
+            download_url: Some("https://example.invalid/large-file".into()),
+            local_path: None,
+        },
+    ];
+    let text = format_mail_attachments_context(&items);
+    assert!(text.contains("report.pdf"));
+    assert!(text.contains("已暂存:"));
+    assert!(text.contains("安全警告：可执行文件"));
+    assert!(text.contains("超大附件链接"));
+}

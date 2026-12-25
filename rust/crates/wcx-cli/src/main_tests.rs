@@ -1207,4 +1207,207 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(root);
     }
+
+    #[tokio::test]
+    async fn daemon_agent_mail_stages_admitted_attachments_and_skips_stranger_attachments() {
+        use async_trait::async_trait;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Mutex;
+        use wcx_config::AgentMailConfig;
+        use wcx_core::{
+            InboundMailMessage, LocalOnlyFeedTransport, MailAttachmentRef, MailEgressTransport,
+            MailIngressTransport, OutboundMailReport,
+        };
+        use wcx_provider::ModelResponse;
+
+        struct MockAttachmentIngress {
+            messages: Mutex<Vec<InboundMailMessage>>,
+            downloads: Arc<AtomicUsize>,
+        }
+        impl MailIngressTransport for MockAttachmentIngress {
+            fn fetch_since_uid(&self, _last_uid: u64) -> Result<Vec<InboundMailMessage>, String> {
+                Ok(self.messages.lock().unwrap().clone())
+            }
+            fn download_attachment(
+                &self,
+                _message_id: &str,
+                attachment: &MailAttachmentRef,
+                dest_dir: &std::path::Path,
+            ) -> Result<Option<std::path::PathBuf>, String> {
+                if attachment.attachment_id.is_none() {
+                    return Ok(None);
+                }
+                self.downloads.fetch_add(1, Ordering::SeqCst);
+                std::fs::create_dir_all(dest_dir).map_err(|e| e.to_string())?;
+                let saved = dest_dir.join(&attachment.filename);
+                std::fs::write(&saved, b"%PDF-1.4\nmock\n%%EOF").map_err(|e| e.to_string())?;
+                Ok(Some(saved))
+            }
+        }
+        struct RecordingEgress(Mutex<Vec<OutboundMailReport>>);
+        impl MailEgressTransport for RecordingEgress {
+            fn send_report(&self, report: &OutboundMailReport) -> Result<String, String> {
+                self.0.lock().unwrap().push(report.clone());
+                Ok("att-out-1".into())
+            }
+        }
+        struct CapturePromptProvider {
+            seen: Arc<Mutex<Vec<String>>>,
+        }
+        #[async_trait(?Send)]
+        impl wcx_core::Provider for CapturePromptProvider {
+            fn model(&self) -> &str {
+                "capture-mock"
+            }
+            async fn chat(
+                &self,
+                messages: &[serde_json::Value],
+                _tools: &[serde_json::Value],
+                _reasoning: Option<&str>,
+            ) -> ModelResponse {
+                if let Some(last_user) = messages
+                    .iter()
+                    .rev()
+                    .find(|m| m["role"] == "user")
+                    .and_then(|m| m["content"].as_str())
+                {
+                    self.seen.lock().unwrap().push(last_user.to_string());
+                }
+                ModelResponse {
+                    content: "已收到附件摘要。".into(),
+                    ..Default::default()
+                }
+            }
+        }
+
+        let root = std::env::temp_dir().join(format!(
+            "wcx-daemon-mail-att-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let store_path = root.join("threads.json");
+        let daemon_server = Arc::new(AppServer::new(
+            Arc::new(JsonThreadStore::open(&store_path).unwrap()),
+            || 1_798_017_300_000,
+        ));
+        let daemon_args = Args {
+            daemon: true,
+            daemon_once: true,
+            workspace: Some(root.clone()),
+            ..Default::default()
+        };
+        let mail_cfg = AgentMailConfig {
+            enabled: true,
+            preset: "agently_cli".into(),
+            username: "direnjie@agent.qq.com".into(),
+            allowed_senders: vec!["2537676793@qq.com".into()],
+            require_spf_dkim: true,
+            ..Default::default()
+        };
+
+        let downloads = Arc::new(AtomicUsize::new(0));
+        let ingress = MockAttachmentIngress {
+            downloads: downloads.clone(),
+            messages: Mutex::new(vec![
+                InboundMailMessage {
+                    uid: 0,
+                    message_id: "msg_stranger_att".into(),
+                    in_reply_to: None,
+                    references: Vec::new(),
+                    from: "evil@spam.test".into(),
+                    subject: "malware".into(),
+                    text_body: "open this".into(),
+                    attachments: vec![MailAttachmentRef {
+                        filename: "evil.exe".into(),
+                        content_type: "application/octet-stream".into(),
+                        size_bytes: 512,
+                        attachment_id: Some("att_evil".into()),
+                        download_url: None,
+                        local_path: None,
+                    }],
+                    auth_results: None,
+                    auto_submitted: false,
+                    received_at_ms: 1_798_017_300_000,
+                },
+                InboundMailMessage {
+                    uid: 0,
+                    message_id: "msg_owner_att".into(),
+                    in_reply_to: None,
+                    references: Vec::new(),
+                    from: "2537676793@qq.com".into(),
+                    subject: "分析报告附件".into(),
+                    text_body: "请帮我看下 report.pdf".into(),
+                    attachments: vec![
+                        MailAttachmentRef {
+                            filename: "report.pdf".into(),
+                            content_type: "application/pdf".into(),
+                            size_bytes: 256,
+                            attachment_id: Some("att_pdf".into()),
+                            download_url: None,
+                            local_path: None,
+                        },
+                        MailAttachmentRef {
+                            filename: "huge.zip".into(),
+                            content_type: "application/zip".into(),
+                            size_bytes: 50_000_000,
+                            attachment_id: None,
+                            download_url: Some("https://example.invalid/huge.zip".into()),
+                            local_path: None,
+                        },
+                    ],
+                    auth_results: None,
+                    auto_submitted: false,
+                    received_at_ms: 1_798_017_301_000,
+                },
+            ]),
+        };
+        let egress = RecordingEgress(Mutex::new(Vec::new()));
+        let seen_prompts = Arc::new(Mutex::new(Vec::new()));
+        let seen_clone = seen_prompts.clone();
+        let make_provider = move |_cfg: &wcx_config::Config| -> Box<dyn wcx_core::Provider> {
+            Box::new(CapturePromptProvider {
+                seen: seen_clone.clone(),
+            })
+        };
+
+        let report = crate::daemon::run_daemon_cycle_with_mail(
+            &daemon_server,
+            &daemon_args,
+            Some(&root),
+            Some(&root),
+            &LocalOnlyFeedTransport,
+            Some((&mail_cfg, &ingress, &egress)),
+            1_798_017_305_000,
+            Some(&make_provider),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(report.mail_rejected_security, 1);
+        assert_eq!(report.mail_admitted, 1);
+        assert_eq!(report.mail_commands_executed, 1);
+        assert_eq!(downloads.load(Ordering::SeqCst), 1);
+        assert!(root
+            .join(".wcx")
+            .join("mail_attachments")
+            .join("msg_owner_att")
+            .join("report.pdf")
+            .is_file());
+        assert!(!root
+            .join(".wcx")
+            .join("mail_attachments")
+            .join("msg_stranger_att")
+            .exists());
+        let prompts = seen_prompts.lock().unwrap();
+        assert!(
+            prompts.iter().any(|p| p.contains("report.pdf")
+                && p.contains("不可信外部输入")
+                && p.contains("超大附件链接")),
+            "expected staged attachment context in prompt: {prompts:?}"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
 }

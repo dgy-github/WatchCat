@@ -23,13 +23,14 @@ use wcx_config::{load_config, AgentMailConfig, Config, Overrides};
 use wcx_core::{
     admit_inbound_mail, build_digest_mail_report, default_global_watchcat_dir,
     discover_codex_hooks, discover_skills, evaluate_delivery_posture_for_workspace,
-    global_memory_db_path, list_pending_inbox_draft_summaries, load_agent_mail_state,
-    load_personal_profile, load_workspace_instructions, new_session_id,
-    poll_workspace_connectors, resolve_inbox_draft_from_mail, save_agent_mail_state,
-    ActionReceipt, AgentLoop, ApprovalDecision, ApprovalHandler, ApprovalRequest,
-    ConfiguredHarnessRuntime, ContextServiceDescriptor, DeliveryPosture, FeedTransport, Genome,
-    GlobalMemoryStore, GoalToolService, MailAdmissionOutcome, MailCommandKind,
-    MailEgressTransport, MailIngressTransport, MailRejectReason, MemoryStore, OutboundMailReport,
+    format_mail_attachments_context, global_memory_db_path, list_pending_inbox_draft_summaries,
+    load_agent_mail_state, load_personal_profile, load_workspace_instructions, new_session_id,
+    poll_workspace_connectors, resolve_inbox_draft_from_mail, sanitize_mail_dir_segment,
+    save_agent_mail_state, ActionReceipt, AgentLoop, ApprovalDecision, ApprovalHandler,
+    ApprovalRequest, ConfiguredHarnessRuntime, ContextServiceDescriptor, DeliveryPosture,
+    FeedTransport, Genome, GlobalMemoryStore, GoalToolService, MailAdmissionOutcome,
+    MailAttachmentRef, MailCommandKind, MailEgressTransport, MailIngressTransport,
+    MailRejectReason, MemoryStore, OutboundMailReport,
     Provider, RuntimeContextSources, RuntimeHostBindings, Session, SessionGrants, TaskCategory,
     UserQuestionHandler, UserQuestionRequest,
 };
@@ -652,12 +653,25 @@ async fn process_agent_mail_cycle(
                                                 })
                                         })
                                         .unwrap_or_else(|| mail_ws.to_path_buf());
+                                    let staged = stage_admitted_mail_attachments(
+                                        &target_ws,
+                                        &msg.message_id,
+                                        &msg.attachments,
+                                        ingress,
+                                        report,
+                                    );
+                                    let att_ctx = format_mail_attachments_context(&staged);
+                                    let full_prompt = if att_ctx.is_empty() {
+                                        objective
+                                    } else {
+                                        format!("{objective}\n\n{att_ctx}")
+                                    };
                                     execute_mail_task(
                                         app_server,
                                         args,
                                         &target_ws,
                                         None,
-                                        &objective,
+                                        &full_prompt,
                                         &sender,
                                         &msg.subject,
                                         &msg.message_id,
@@ -692,12 +706,25 @@ async fn process_agent_mail_cycle(
                                             _ => None,
                                         })
                                         .unwrap_or_else(|| mail_ws.to_path_buf());
+                                    let staged = stage_admitted_mail_attachments(
+                                        &reply_ws,
+                                        &msg.message_id,
+                                        &msg.attachments,
+                                        ingress,
+                                        report,
+                                    );
+                                    let att_ctx = format_mail_attachments_context(&staged);
+                                    let full_prompt = if att_ctx.is_empty() {
+                                        instruction
+                                    } else {
+                                        format!("{instruction}\n\n{att_ctx}")
+                                    };
                                     execute_mail_task(
                                         app_server,
                                         args,
                                         &reply_ws,
                                         Some(&thread_id),
-                                        &instruction,
+                                        &full_prompt,
                                         &sender,
                                         &msg.subject,
                                         &msg.message_id,
@@ -767,6 +794,38 @@ async fn process_agent_mail_cycle(
             }
         }
     }
+}
+
+fn stage_admitted_mail_attachments(
+    workspace: &Path,
+    message_id: &str,
+    attachments: &[MailAttachmentRef],
+    ingress: &dyn MailIngressTransport,
+    report: &mut DaemonCycleReport,
+) -> Vec<MailAttachmentRef> {
+    if attachments.is_empty() {
+        return Vec::new();
+    }
+    let dest_dir = workspace
+        .join(".wcx")
+        .join("mail_attachments")
+        .join(sanitize_mail_dir_segment(message_id));
+    let mut staged = Vec::with_capacity(attachments.len());
+    for att in attachments {
+        let mut item = att.clone();
+        match ingress.download_attachment(message_id, att, &dest_dir) {
+            Ok(Some(path)) => item.local_path = Some(path),
+            Ok(None) => {}
+            Err(err) => {
+                report.mail_errors.push(format!(
+                    "attachment download failed ({}): {err}",
+                    att.filename
+                ));
+            }
+        }
+        staged.push(item);
+    }
+    staged
 }
 
 #[allow(clippy::too_many_arguments)]

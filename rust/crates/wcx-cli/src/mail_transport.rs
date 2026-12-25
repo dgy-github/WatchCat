@@ -10,6 +10,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -441,6 +442,18 @@ impl MailIngressTransport for LiveMailTransport {
             Self::AgentlyCli(inner) => inner.fetch_since_uid(last_uid),
         }
     }
+
+    fn download_attachment(
+        &self,
+        message_id: &str,
+        attachment: &MailAttachmentRef,
+        dest_dir: &Path,
+    ) -> Result<Option<PathBuf>, String> {
+        match self {
+            Self::ImapSmtp(inner) => inner.download_attachment(message_id, attachment, dest_dir),
+            Self::AgentlyCli(inner) => inner.download_attachment(message_id, attachment, dest_dir),
+        }
+    }
 }
 
 impl MailEgressTransport for LiveMailTransport {
@@ -654,10 +667,25 @@ pub(crate) fn parse_agently_read_json(
                         .or_else(|| att.get("size"))
                         .and_then(Value::as_u64)
                         .unwrap_or(0) as usize;
+                    let attachment_id = att
+                        .get("attachment_id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    let download_url = att
+                        .get("download_url")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
                     MailAttachmentRef {
                         filename,
                         content_type,
                         size_bytes,
+                        attachment_id,
+                        download_url,
+                        local_path: None,
                     }
                 })
                 .collect()
@@ -960,6 +988,87 @@ fn agently_send_blocking(
     result
 }
 
+pub(crate) fn build_agently_download_args(message_id: &str, attachment_id: &str) -> Vec<String> {
+    vec![
+        "attachment".to_string(),
+        "+download".to_string(),
+        "--msg".to_string(),
+        message_id.to_string(),
+        "--att".to_string(),
+        attachment_id.to_string(),
+        "--output".to_string(),
+        ".".to_string(),
+    ]
+}
+
+pub(crate) fn parse_agently_download_json(raw: &str, dest_dir: &Path) -> Result<PathBuf, String> {
+    let envelope = check_agently_envelope(raw, "attachment +download")?;
+    let saved_raw = envelope
+        .pointer("/data/saved_to")
+        .or_else(|| envelope.get("saved_to"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "agently-cli attachment +download missing saved_to".to_string())?;
+    let saved_path = Path::new(saved_raw);
+    if saved_path
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err(format!(
+            "rejected attachment path traversal outside staging dir: {saved_raw}"
+        ));
+    }
+    let resolved = if saved_path.is_absolute() {
+        saved_path.to_path_buf()
+    } else {
+        dest_dir.join(saved_path)
+    };
+    if saved_path.is_absolute() && !resolved.starts_with(dest_dir) {
+        return Err(format!(
+            "rejected absolute attachment path outside staging dir: {saved_raw}"
+        ));
+    }
+    if let (Ok(canon_dest), Ok(canon_file)) = (dest_dir.canonicalize(), resolved.canonicalize()) {
+        if !canon_file.starts_with(&canon_dest) {
+            return Err(format!(
+                "rejected attachment path escaping staging dir: {saved_raw}"
+            ));
+        }
+        return Ok(canon_file);
+    }
+    Ok(resolved)
+}
+
+fn agently_download_blocking(
+    cfg: &AgentMailConfig,
+    cli_bin: &str,
+    message_id: &str,
+    attachment: &MailAttachmentRef,
+    dest_dir: &Path,
+) -> Result<Option<PathBuf>, String> {
+    let Some(att_id) = attachment
+        .attachment_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(None);
+    };
+    let max_bytes = u64::from(cfg.max_attachment_mb.max(1)) * 1024 * 1024;
+    if (attachment.size_bytes as u64) > max_bytes {
+        return Err(format!(
+            "inbound attachment '{}' ({} bytes) exceeds max_attachment_mb ({} MB)",
+            attachment.filename, attachment.size_bytes, cfg.max_attachment_mb
+        ));
+    }
+    fs::create_dir_all(dest_dir)
+        .map_err(|err| format!("failed to create mail attachment dir: {err}"))?;
+    let args = build_agently_download_args(message_id, att_id);
+    let raw = run_agently_cli(cli_bin, Some(dest_dir), &args)?;
+    parse_agently_download_json(&raw, dest_dir).map(Some)
+}
+
 impl MailIngressTransport for AgentlyCliTransport {
     fn fetch_since_uid(&self, _last_uid: u64) -> Result<Vec<InboundMailMessage>, String> {
         let cfg = self.cfg.clone();
@@ -968,6 +1077,22 @@ impl MailIngressTransport for AgentlyCliTransport {
         std::thread::spawn(move || agently_fetch_blocking(&cfg, &cli_bin, &fetched))
             .join()
             .map_err(|_| "agently-cli ingress worker thread panicked".to_string())?
+    }
+
+    fn download_attachment(
+        &self,
+        message_id: &str,
+        attachment: &MailAttachmentRef,
+        dest_dir: &Path,
+    ) -> Result<Option<PathBuf>, String> {
+        let cfg = self.cfg.clone();
+        let cli_bin = self.cli_bin.clone();
+        let msg_id = message_id.to_string();
+        let att = attachment.clone();
+        let dest = dest_dir.to_path_buf();
+        std::thread::spawn(move || agently_download_blocking(&cfg, &cli_bin, &msg_id, &att, &dest))
+            .join()
+            .map_err(|_| "agently-cli attachment worker thread panicked".to_string())?
     }
 }
 
@@ -1146,5 +1271,58 @@ mod tests {
                 instruction: "继续排查".into(),
             }
         );
+    }
+
+    #[test]
+    fn agently_read_parses_normal_and_large_attachments() {
+        let read_json = r#"{
+            "ok": true,
+            "data": {
+                "message_id": "msg_att_1",
+                "from": {"email": "2537676793@qq.com"},
+                "subject": "资料附件",
+                "body_format": "PLAIN",
+                "body": "请查收",
+                "created_at": "2026-12-25T04:00:00Z",
+                "attachments": [
+                    {
+                        "attachment_id": "att_123",
+                        "filename": "report.pdf",
+                        "content_type": "application/pdf",
+                        "size": 4096
+                    },
+                    {
+                        "filename": "big.zip",
+                        "content_type": "application/zip",
+                        "download_url": "https://example.invalid/big.zip",
+                        "size": 99999999
+                    }
+                ]
+            }
+        }"#;
+        let msg = parse_agently_read_json(read_json, 0).unwrap();
+        assert_eq!(msg.attachments.len(), 2);
+        assert_eq!(msg.attachments[0].attachment_id.as_deref(), Some("att_123"));
+        assert_eq!(msg.attachments[0].size_bytes, 4096);
+        assert!(msg.attachments[0].local_path.is_none());
+        assert!(msg.attachments[1].attachment_id.is_none());
+        assert_eq!(
+            msg.attachments[1].download_url.as_deref(),
+            Some("https://example.invalid/big.zip")
+        );
+    }
+
+    #[test]
+    fn agently_download_parser_resolves_path_and_rejects_escape() {
+        let dest = Path::new("/tmp/wcx_stage_dest");
+        let ok_json = r#"{"ok": true, "data": {"saved_to": "./report.pdf"}}"#;
+        let resolved = parse_agently_download_json(ok_json, dest).unwrap();
+        assert_eq!(resolved, dest.join("./report.pdf"));
+
+        let traversal = r#"{"ok": true, "data": {"saved_to": "../../escape.exe"}}"#;
+        assert!(parse_agently_download_json(traversal, dest).is_err());
+
+        let abs_escape = r#"{"ok": true, "data": {"saved_to": "/etc/passwd"}}"#;
+        assert!(parse_agently_download_json(abs_escape, dest).is_err());
     }
 }
