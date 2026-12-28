@@ -1,6 +1,6 @@
 # WatchCat 通用 PA 后台引擎演进路线图（v2.0）
 
-> 更新时间：2026-12-24
+> 更新时间：2026-12-28
 > 基线提交：`main`（`4525257` Phase 1+2 收口 + `4540db4` GitHub Actions CI）
 > 本文档定义 WatchCat（`wcx`）如何从「本地桌面异步批处理助理」演进为「**远程邮件派活、本地沙箱干完直接回邮成品、懂个人画像、具备 Terminal / Browser / Computer 三域受控手脚**」的 Local-First 个人代理（Personal Agent, PA）引擎。
 
@@ -33,7 +33,7 @@ Phase 1+2 已解决「关掉 GUI 后后台仍能巡检并暂存草稿」的问�
 
 ```mermaid
 flowchart LR
-    M["手机端 Agent Mail (QQ 邮箱)"] -->|"IMAP 993 · 白名单/SPF/防重放"| CTRL
+    M["手机端远程通道<br/>(Agent Mail / 飞书 IM)"] -->|"白名单 · 防重放 · 零公网端口"| CTRL
     EXT["本地事件 (文件 / 邮件 / 日程)"] -->|"TriggerGate 去重 & 配额"| CTRL
 
     CTRL["WatchCat 常驻总控 (AppServer / daemon)<br/>默认撤防 · 人工零延迟抢占"] --> CORE
@@ -311,6 +311,26 @@ pub trait ComputerController {
    - **P1-4**：历史大输出分代归档（最近 N 轮保原文，超阈值旧输出摘要化）；
    - **P2-5**：将 `turn.rs` 内嵌的特定交付物校验抽离为可插拔钩子。
 
+### 4.6 飞书 / Lark 实时 IM 远程指挥通道（`lark-cli`）
+
+#### 配置契约（`~/.watchcat/config.toml`）
+
+```toml
+[feishu]
+enabled = false
+allowed_open_ids = ["ou_xxxxxxxxxxxxxxxx"]  # 强白名单：严格区分大小写，名单外直接丢弃
+allow_group_mentions = false                # 默认仅响应私聊；开启后群聊仍须 @机器人
+send_screenshots = true                     # Browser / Computer 操作后自动回传截图证据
+cli_bin = ""                                # 可选；留空自动使用系统 PATH 中的 lark-cli
+```
+
+#### 运行时契约与安全约束
+1. **零公网端口**：通过本机 `lark-cli event consume im.message.receive_v1 --as bot` 建立出站 WebSocket 长连接实时接收消息，无需暴露任何公网 Webhook。
+2. **优雅退出与抗休眠重连**：`event consume` 子进程保持 `stdin` 管道开启并在退出时以 EOF 触发优雅终止；仅在进程健康运行 `>= 15s` 后才重置重连退避（`3s → 60s`）。
+3. **严格 JSON 输出契约**：消息回复与发送统一经 stdin 管道传入（`--markdown -` / `--text -`），严格按 `ok == true` 判定成功；本地 `--image` 仅传工作目录相对文件名，防止路径越界。
+4. **确定性模型外护栏**：Bot/自循环消息直接丢弃；`allowed_open_ids` 精确区分大小写校验；群聊默认关闭且开启后强制校验 `@` 提及；`message_id` 持久化去重；P2P 支持多轮续接与 `/new` / `新对话` 重置；`.wcx/inbox` 草稿支持显式与私聊隐式回复结算。
+5. **GUI 配置与状态可观测**：`设置 → 远程与操控` 与 `PatrolPanel` 提供 `[feishu]` 开关、白名单编辑（保留大小写）、`lark-cli auth status --json --verify` 在线探测以及收发/拦截/草稿统计面板。
+
 ---
 
 ## 5. 分阶段落地路线与验收标准
@@ -324,7 +344,10 @@ pub trait ComputerController {
 | **Phase 4A** | **Browser Use（CDP）控制器**：独立 Profile、域名策略、观察绑定、防重复提交、下载隔离、证据截图 | ✅ 已完成 (`b07902b` / `551de33`) | 人工模拟页面跳转/弹窗时 100% 拒绝盲点；支付/OAuth 页自动暂停转 `L1`；`TriggerWake` 禁用 `browser_act`；CI 全绿 |
 | **Phase 4B** | **Computer Use（Windows UIA）控制器 + P0-2 Recon Pass**：原生控件树操作、物理键鼠抢占、黑名单窗口拦截、Orchestrator 预探路 | ✅ 已完成 (`fd14706`) | 触发物理鼠标/键盘后毫秒级暂停；焦点切换/审批过期 100% 拒绝执行；完成后必附硬证据；`Orchestrator` 具备只读预探路 |
 | **收尾增强** | **GUI 配置页 & 认知回路审计闭环**：`[agent_mail]`/`[browser]`/`[computer]` GUI 设置页（`21181d7`）、P0-1 动态尾窗（`1832dc7`）、P1-3 中文 `tool_search` 分页（`a22959a`）、P1-4 历史输出分代归档（`f747996`）、P2-5 可插拔 `DeliverableValidator`（`57d44e1`）与 `LanguageChecker`（`3940507`）钩子 | ✅ 已完成 | `protocol:check` / `typecheck` / `vite build` / Rust 单测全绿；`turn.rs` 脱离 PDF 与 Python 硬编码，支持注册/卸载自定义交付物校验器与语言检查器 |
-| **实机联调与 Agent Mail CLI** | **三链路实机冒烟 & `agently_cli` OAuth 接入**：[smoke-live.py](../scripts/smoke-live.py)（隔离端口 CDP、只读 UIA、QQ IMAP/SMTP TLS、只读 `agently-cli`）、CI 上传 `wcx.exe` 产物（`03d0495`）、`preset = "agently_cli"` 传输后端（`098db5a`）与引用块 `[WCX-THREAD:id]` / `[WCX-DRAFT:id]` 多轮关联 | ✅ 已完成 (本轮) | `direnjie@agent.qq.com` 实机收发闭环通过；四项本机冒烟脚本与全 3 个 CI job 绿灯，可下载含 `agently_cli` 的 `wcx.exe` |
+| **实机联调与 Agent Mail CLI** | **三链路实机冒烟 & `agently_cli` OAuth 接入**：[smoke-live.py](../scripts/smoke-live.py)（隔离端口 CDP、只读 UIA、QQ IMAP/SMTP TLS、只读 `agently-cli`）、CI 上传 `wcx.exe` 产物（`03d0495`）、`preset = "agently_cli"` 传输后端（`098db5a`）与引用块 `[WCX-THREAD:id]` / `[WCX-DRAFT:id]` 多轮关联 | ✅ 已完成 | `direnjie@agent.qq.com` 实机收发闭环通过；四项本机冒烟脚本与全 3 个 CI job 绿灯，可下载含 `agently_cli` 的 `wcx.exe` |
+| **飞书实时 IM 通道 & GUI 闭环** | `wcx-config`/`wcx-core`/`wcx-cli` 接入 `lark-cli` WebSocket 实时通道（`5271f13`），以及 `Settings` / `AutomationSettings` / `PatrolPanel` 飞书配置与 `feishu_status` 在线探测 | ✅ 已完成 (本轮) | `allowed_open_ids` 严格区分大小写、`ok == true` 契约、私聊多轮 + 截图回传；前端与 Rust 校验全绿 |
+| **Computer Use 实机工程强化** | 窗口枚举/标题查找/`launch_app`（`8616013`）、Electron UIA 过滤与紧凑摘要（`cc56a57` / `79ca4da`）、压缩前超大输出归档兜底（`2b55cc0`）、Per-Monitor V2 DPI 与剪贴板中文输入及防自抢占（`6be44ce` / `ebdc867`）、常驻 UIA Worker 加速与 1920px 缩放（`7833d2c`）、`PrintWindow` 防遮挡截图（`381253c`） | ✅ 已完成 | 飞书指令实机操控 Teams 发消息、汇总群聊并回传无遮挡截图；全 3 个 CI job 绿灯 |
+| **后台常驻抗休眠断网加固** | `agently-cli` 进程内串行互斥 + `token storage lock` 退避重试、健康 `+watch` 期间降频 `+list` 对账、Windows 子进程树清理（`taskkill /T /F`）、`agently-cli` 与 `lark-cli` 仅在健康运行时长 `>= 15s` 后重置重连退避（`d36f78a`） | ✅ 已完成 (本轮) | 消除休眠/恢复期间并发 token 刷新导致的锁超时与 3s 高频重连风暴 |
 
 ---
 
