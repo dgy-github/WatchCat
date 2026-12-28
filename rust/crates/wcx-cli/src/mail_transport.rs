@@ -14,7 +14,7 @@ use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine;
@@ -31,6 +31,67 @@ use wcx_core::{
 
 const IO_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_FETCH_PER_CYCLE: usize = 10;
+const AGENTLY_WATCH_RECONCILE_INTERVAL: Duration = Duration::from_secs(300);
+const AGENTLY_WATCH_HEALTHY_UPTIME: Duration = Duration::from_secs(15);
+const AGENTLY_WATCH_MAX_BACKOFF_SECS: u64 = 60;
+
+/// Compute the next reconnect backoff delay after a watch listener exits or fails to spawn.
+/// Resets to 3s only after the session stayed up for at least `healthy_threshold`.
+pub(crate) fn next_watch_backoff_secs(
+    current_backoff_secs: u64,
+    session_uptime: Duration,
+    healthy_threshold: Duration,
+    max_backoff_secs: u64,
+) -> u64 {
+    if session_uptime >= healthy_threshold {
+        3
+    } else {
+        current_backoff_secs
+            .saturating_mul(2)
+            .clamp(3, max_backoff_secs)
+    }
+}
+
+/// Decide whether `agently-cli message +list` should run on this cycle.
+/// Defers polling while `+watch` is backing off (to avoid piling onto OAuth lock
+/// contention during sleep/network recovery) and while `+watch` is healthy until
+/// the safety-net reconcile interval elapses.
+pub(crate) fn should_run_agently_list_poll(
+    watch_running: bool,
+    watch_in_backoff: bool,
+    last_reconcile_elapsed: Option<Duration>,
+    reconcile_interval: Duration,
+) -> bool {
+    if watch_in_backoff {
+        return false;
+    }
+    if watch_running {
+        return last_reconcile_elapsed.is_none_or(|elapsed| elapsed >= reconcile_interval);
+    }
+    true
+}
+
+/// Detect transient `agently-cli` token storage lock contention errors.
+pub(crate) fn is_agently_token_lock_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("token storage lock")
+        || (lower.contains("waiting for token") && lower.contains("lock"))
+}
+
+fn kill_child_tree(proc: &mut Child) {
+    #[cfg(windows)]
+    {
+        let pid = proc.id().to_string();
+        let _ = Command::new("taskkill")
+            .args(["/PID", &pid, "/T", "/F"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    let _ = proc.kill();
+    let _ = proc.wait();
+}
 
 /// Live TLS IMAP/SMTP transport supporting QQ Mail, 163, Gmail, and custom endpoints.
 #[derive(Debug, Clone)]
@@ -397,21 +458,28 @@ pub(crate) struct AgentlyCliTransport {
     cli_bin: String,
     fetched_ids: Arc<Mutex<HashSet<String>>>,
     queued_watch_messages: Arc<Mutex<Vec<InboundMailMessage>>>,
+    cli_mutex: Arc<Mutex<()>>,
+    watch_running: Arc<AtomicBool>,
+    watch_in_backoff: Arc<AtomicBool>,
+    last_reconcile_at: Arc<Mutex<Option<Instant>>>,
 }
 
 /// Lifecycle guard that stops the background `agently-cli +watch` process on drop.
 pub(crate) struct AgentlyWatchGuard {
     stop: Arc<AtomicBool>,
     child: Arc<Mutex<Option<Child>>>,
+    watch_running: Arc<AtomicBool>,
+    watch_in_backoff: Arc<AtomicBool>,
 }
 
 impl Drop for AgentlyWatchGuard {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
+        self.watch_running.store(false, Ordering::SeqCst);
+        self.watch_in_backoff.store(false, Ordering::SeqCst);
         if let Ok(mut guard) = self.child.lock() {
             if let Some(mut proc) = guard.take() {
-                let _ = proc.kill();
-                let _ = proc.wait();
+                kill_child_tree(&mut proc);
             }
         }
     }
@@ -435,6 +503,10 @@ impl AgentlyCliTransport {
             cli_bin,
             fetched_ids: Arc::new(Mutex::new(HashSet::new())),
             queued_watch_messages: Arc::new(Mutex::new(Vec::new())),
+            cli_mutex: Arc::new(Mutex::new(())),
+            watch_running: Arc::new(AtomicBool::new(false)),
+            watch_in_backoff: Arc::new(AtomicBool::new(false)),
+            last_reconcile_at: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -449,6 +521,10 @@ impl AgentlyCliTransport {
         let cli_bin = self.cli_bin.clone();
         let fetched_ids = self.fetched_ids.clone();
         let queued = self.queued_watch_messages.clone();
+        let watch_running = self.watch_running.clone();
+        let watch_in_backoff = self.watch_in_backoff.clone();
+        let watch_running_bg = watch_running.clone();
+        let watch_in_backoff_bg = watch_in_backoff.clone();
 
         std::thread::spawn(move || {
             let mut backoff_secs = 3u64;
@@ -457,24 +533,44 @@ impl AgentlyCliTransport {
                     .args(["message", "+watch", "--msg-format", "full"])
                     .stdin(Stdio::null())
                     .stdout(Stdio::piped())
-                    .stderr(Stdio::inherit())
+                    .stderr(Stdio::piped())
                     .spawn();
                 let mut child = match spawned {
                     Ok(child) => child,
                     Err(err) => {
+                        watch_running_bg.store(false, Ordering::SeqCst);
+                        watch_in_backoff_bg.store(true, Ordering::SeqCst);
                         eprintln!(
-                            "[wcx-daemon] agently-cli +watch spawn failed: {err} (retry in {backoff_secs}s)"
+                            "[wcx-daemon][agent-mail] agently-cli +watch spawn failed: {err} (retry in {backoff_secs}s)"
                         );
                         sleep_with_stop(&stop_bg, backoff_secs);
-                        backoff_secs = (backoff_secs * 2).min(15);
+                        backoff_secs = next_watch_backoff_secs(
+                            backoff_secs,
+                            Duration::ZERO,
+                            AGENTLY_WATCH_HEALTHY_UPTIME,
+                            AGENTLY_WATCH_MAX_BACKOFF_SECS,
+                        );
                         continue;
                     }
                 };
-                backoff_secs = 3;
+                let started_at = Instant::now();
+                watch_in_backoff_bg.store(false, Ordering::SeqCst);
+                watch_running_bg.store(true, Ordering::SeqCst);
                 let stdout = child.stdout.take();
+                let stderr = child.stderr.take();
                 if let Ok(mut guard) = child_bg.lock() {
                     *guard = Some(child);
                 }
+                let stderr_handle = stderr.map(|err_pipe| {
+                    std::thread::spawn(move || {
+                        for line in BufReader::new(err_pipe).lines().map_while(Result::ok) {
+                            let trimmed = line.trim();
+                            if !trimmed.is_empty() {
+                                eprintln!("[wcx-daemon][agent-mail] {trimmed}");
+                            }
+                        }
+                    })
+                });
                 if let Some(stdout) = stdout {
                     let reader = BufReader::new(stdout);
                     for line in reader.lines() {
@@ -502,27 +598,46 @@ impl AgentlyCliTransport {
                             }
                             Ok(None) => {}
                             Err(err) => {
-                                eprintln!("[wcx-daemon] agently-cli +watch event error: {err}");
+                                eprintln!("[wcx-daemon][agent-mail] agently-cli +watch event error: {err}");
                             }
                         }
                     }
                 }
                 if let Ok(mut guard) = child_bg.lock() {
                     if let Some(mut proc) = guard.take() {
-                        let _ = proc.kill();
-                        let _ = proc.wait();
+                        kill_child_tree(&mut proc);
                     }
                 }
+                if let Some(handle) = stderr_handle {
+                    let _ = handle.join();
+                }
+                watch_running_bg.store(false, Ordering::SeqCst);
+                let uptime = started_at.elapsed();
+                backoff_secs = next_watch_backoff_secs(
+                    backoff_secs,
+                    uptime,
+                    AGENTLY_WATCH_HEALTHY_UPTIME,
+                    AGENTLY_WATCH_MAX_BACKOFF_SECS,
+                );
                 if !stop_bg.load(Ordering::SeqCst) {
+                    watch_in_backoff_bg.store(true, Ordering::SeqCst);
+                    eprintln!(
+                        "[wcx-daemon][agent-mail] +watch exited (uptime={}s), reconnecting in {}s",
+                        uptime.as_secs(),
+                        backoff_secs
+                    );
                     sleep_with_stop(&stop_bg, backoff_secs);
-                    backoff_secs = (backoff_secs * 2).min(15);
                 }
             }
+            watch_running_bg.store(false, Ordering::SeqCst);
+            watch_in_backoff_bg.store(false, Ordering::SeqCst);
         });
 
         Some(AgentlyWatchGuard {
             stop,
             child: child_slot,
+            watch_running,
+            watch_in_backoff,
         })
     }
 }
@@ -1050,10 +1165,38 @@ fn run_agently_cli(
     Ok(stdout)
 }
 
+fn run_agently_cli_with_retry(
+    cli_bin: &str,
+    cwd: Option<&Path>,
+    args: &[String],
+    cli_mutex: &Arc<Mutex<()>>,
+) -> Result<String, String> {
+    let mut attempt = 0u32;
+    loop {
+        let result = {
+            let _guard = cli_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            run_agently_cli(cli_bin, cwd, args)
+        };
+        match result {
+            Err(err) if is_agently_token_lock_error(&err) && attempt < 2 => {
+                let delay_secs = 2u64 << attempt;
+                eprintln!(
+                    "[wcx-daemon][agent-mail] agently-cli token storage lock busy, retrying in {delay_secs}s (attempt {}/2)",
+                    attempt + 1
+                );
+                std::thread::sleep(Duration::from_secs(delay_secs));
+                attempt += 1;
+            }
+            other => return other,
+        }
+    }
+}
+
 fn agently_fetch_blocking(
     cfg: &AgentMailConfig,
     cli_bin: &str,
     fetched_ids: &Arc<Mutex<HashSet<String>>>,
+    cli_mutex: &Arc<Mutex<()>>,
 ) -> Result<Vec<InboundMailMessage>, String> {
     let list_args = vec![
         "message".to_string(),
@@ -1063,7 +1206,7 @@ fn agently_fetch_blocking(
         "--limit".to_string(),
         MAX_FETCH_PER_CYCLE.to_string(),
     ];
-    let list_raw = run_agently_cli(cli_bin, None, &list_args)?;
+    let list_raw = run_agently_cli_with_retry(cli_bin, None, &list_args, cli_mutex)?;
     let items = parse_agently_list_json(&list_raw)?;
     let own_addr = extract_email_address(&cfg.username);
     let allowed: Vec<String> = cfg
@@ -1121,7 +1264,7 @@ fn agently_fetch_blocking(
             "--id".to_string(),
             item.message_id.clone(),
         ];
-        let read_raw = run_agently_cli(cli_bin, None, &read_args)?;
+        let read_raw = run_agently_cli_with_retry(cli_bin, None, &read_args, cli_mutex)?;
         let parsed = parse_agently_read_json(&read_raw, now_ms)?;
         if let Ok(mut set) = fetched_ids.lock() {
             set.insert(item.message_id);
@@ -1136,6 +1279,7 @@ fn agently_send_blocking(
     cfg: &AgentMailConfig,
     cli_bin: &str,
     report: &OutboundMailReport,
+    cli_mutex: &Arc<Mutex<()>>,
 ) -> Result<String, String> {
     let recipient = validate_outbound_report(cfg, report)?;
     let now_nanos = SystemTime::now()
@@ -1193,7 +1337,7 @@ fn agently_send_blocking(
             .map_err(|err| format!("failed to write temp mail body: {err}"))?;
 
         let (args, _) = build_agently_egress_args(report, &recipient, &body_rel, &attachment_rels);
-        let raw = match run_agently_cli(cli_bin, Some(&tmp_dir), &args) {
+        let raw = match run_agently_cli_with_retry(cli_bin, Some(&tmp_dir), &args, cli_mutex) {
             Ok(out) => out,
             Err(err)
                 if use_markdown
@@ -1204,7 +1348,7 @@ fn agently_send_blocking(
                     .map_err(|write_err| format!("failed to write fallback plain body: {write_err}"))?;
                 let (plain_args, _) =
                     build_agently_egress_args(report, &recipient, "./body.txt", &attachment_rels);
-                run_agently_cli(cli_bin, Some(&tmp_dir), &plain_args)?
+                run_agently_cli_with_retry(cli_bin, Some(&tmp_dir), &plain_args, cli_mutex)?
             }
             Err(err) => return Err(err),
         };
@@ -1280,6 +1424,7 @@ fn agently_download_blocking(
     message_id: &str,
     attachment: &MailAttachmentRef,
     dest_dir: &Path,
+    cli_mutex: &Arc<Mutex<()>>,
 ) -> Result<Option<PathBuf>, String> {
     let Some(att_id) = attachment
         .attachment_id
@@ -1299,7 +1444,7 @@ fn agently_download_blocking(
     fs::create_dir_all(dest_dir)
         .map_err(|err| format!("failed to create mail attachment dir: {err}"))?;
     let args = build_agently_download_args(message_id, att_id);
-    let raw = run_agently_cli(cli_bin, Some(dest_dir), &args)?;
+    let raw = run_agently_cli_with_retry(cli_bin, Some(dest_dir), &args, cli_mutex)?;
     parse_agently_download_json(&raw, dest_dir).map(Some)
 }
 
@@ -1312,12 +1457,36 @@ impl MailIngressTransport for AgentlyCliTransport {
                 return Ok(drained);
             }
         }
+        let watch_running = self.watch_running.load(Ordering::SeqCst);
+        let watch_in_backoff = self.watch_in_backoff.load(Ordering::SeqCst);
+        let last_reconcile_elapsed = self
+            .last_reconcile_at
+            .lock()
+            .ok()
+            .and_then(|slot| slot.map(|t| t.elapsed()));
+        if !should_run_agently_list_poll(
+            watch_running,
+            watch_in_backoff,
+            last_reconcile_elapsed,
+            AGENTLY_WATCH_RECONCILE_INTERVAL,
+        ) {
+            return Ok(Vec::new());
+        }
         let cfg = self.cfg.clone();
         let cli_bin = self.cli_bin.clone();
         let fetched = self.fetched_ids.clone();
-        std::thread::spawn(move || agently_fetch_blocking(&cfg, &cli_bin, &fetched))
-            .join()
-            .map_err(|_| "agently-cli ingress worker thread panicked".to_string())?
+        let cli_mutex = self.cli_mutex.clone();
+        let result = std::thread::spawn(move || {
+            agently_fetch_blocking(&cfg, &cli_bin, &fetched, &cli_mutex)
+        })
+        .join()
+        .map_err(|_| "agently-cli ingress worker thread panicked".to_string())?;
+        if result.is_ok() {
+            if let Ok(mut slot) = self.last_reconcile_at.lock() {
+                *slot = Some(Instant::now());
+            }
+        }
+        result
     }
 
     fn download_attachment(
@@ -1331,9 +1500,12 @@ impl MailIngressTransport for AgentlyCliTransport {
         let msg_id = message_id.to_string();
         let att = attachment.clone();
         let dest = dest_dir.to_path_buf();
-        std::thread::spawn(move || agently_download_blocking(&cfg, &cli_bin, &msg_id, &att, &dest))
-            .join()
-            .map_err(|_| "agently-cli attachment worker thread panicked".to_string())?
+        let cli_mutex = self.cli_mutex.clone();
+        std::thread::spawn(move || {
+            agently_download_blocking(&cfg, &cli_bin, &msg_id, &att, &dest, &cli_mutex)
+        })
+        .join()
+        .map_err(|_| "agently-cli attachment worker thread panicked".to_string())?
     }
 }
 
@@ -1342,7 +1514,8 @@ impl MailEgressTransport for AgentlyCliTransport {
         let cfg = self.cfg.clone();
         let cli_bin = self.cli_bin.clone();
         let report = report.clone();
-        std::thread::spawn(move || agently_send_blocking(&cfg, &cli_bin, &report))
+        let cli_mutex = self.cli_mutex.clone();
+        std::thread::spawn(move || agently_send_blocking(&cfg, &cli_bin, &report, &cli_mutex))
             .join()
             .map_err(|_| "agently-cli egress worker thread panicked".to_string())?
     }
@@ -1657,5 +1830,37 @@ mod tests {
         let ids: Vec<&str> = drained.iter().map(|m| m.message_id.as_str()).collect();
         assert_eq!(ids, vec!["msg_earlier", "msg_later"]);
         assert!(transport.queued_watch_messages.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn watch_backoff_grows_on_short_failure_and_resets_after_healthy_uptime() {
+        let threshold = Duration::from_secs(15);
+        assert_eq!(next_watch_backoff_secs(3, Duration::from_secs(2), threshold, 60), 6);
+        assert_eq!(next_watch_backoff_secs(6, Duration::from_secs(14), threshold, 60), 12);
+        assert_eq!(next_watch_backoff_secs(48, Duration::ZERO, threshold, 60), 60);
+        assert_eq!(next_watch_backoff_secs(60, Duration::from_secs(15), threshold, 60), 3);
+        assert_eq!(next_watch_backoff_secs(30, Duration::from_secs(120), threshold, 60), 3);
+    }
+
+    #[test]
+    fn agently_list_poll_defers_while_watch_healthy_or_backing_off() {
+        let interval = Duration::from_secs(300);
+        assert!(!should_run_agently_list_poll(false, true, None, interval));
+        assert!(!should_run_agently_list_poll(true, true, Some(Duration::from_secs(999)), interval));
+        assert!(should_run_agently_list_poll(true, false, None, interval));
+        assert!(!should_run_agently_list_poll(true, false, Some(Duration::from_secs(60)), interval));
+        assert!(should_run_agently_list_poll(true, false, Some(Duration::from_secs(300)), interval));
+        assert!(should_run_agently_list_poll(false, false, Some(Duration::from_secs(1)), interval));
+    }
+
+    #[test]
+    fn agently_token_lock_error_detector_matches_workspace_lock_timeout() {
+        assert!(is_agently_token_lock_error(
+            r#"agently-cli failed: timed out waiting for token storage lock for workspace "antigravity""#
+        ));
+        assert!(is_agently_token_lock_error(
+            "Error: Waiting for token refresh lock timed out"
+        ));
+        assert!(!is_agently_token_lock_error("network timeout reaching mail server"));
     }
 }

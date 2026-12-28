@@ -18,7 +18,7 @@ use std::path::Path;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 use wcx_config::FeishuConfig;
@@ -127,11 +127,16 @@ impl LarkCliTransport {
                             "[wcx-daemon][feishu] lark-cli spawn failed: {err} (retry in {backoff_secs}s)"
                         );
                         sleep_with_stop(&stop_bg, backoff_secs);
-                        backoff_secs = (backoff_secs * 2).min(15);
+                        backoff_secs = crate::mail_transport::next_watch_backoff_secs(
+                            backoff_secs,
+                            Duration::ZERO,
+                            Duration::from_secs(15),
+                            60,
+                        );
                         continue;
                     }
                 };
-                backoff_secs = 3;
+                let started_at = Instant::now();
                 let child_stdin = child.stdin.take();
                 let child_stdout = child.stdout.take();
                 let child_stderr = child.stderr.take();
@@ -204,8 +209,19 @@ impl LarkCliTransport {
                     let _ = handle.join();
                 }
                 if !stop_bg.load(Ordering::SeqCst) {
+                    let uptime = started_at.elapsed();
+                    backoff_secs = crate::mail_transport::next_watch_backoff_secs(
+                        backoff_secs,
+                        uptime,
+                        Duration::from_secs(15),
+                        60,
+                    );
+                    eprintln!(
+                        "[wcx-daemon][feishu] lark-cli exited (uptime={}s), reconnecting in {}s",
+                        uptime.as_secs(),
+                        backoff_secs
+                    );
                     sleep_with_stop(&stop_bg, backoff_secs);
-                    backoff_secs = (backoff_secs * 2).min(15);
                 }
             }
         });
