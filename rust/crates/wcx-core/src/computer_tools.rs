@@ -19,10 +19,10 @@ use base64::Engine;
 use serde_json::{json, Value};
 
 use crate::computer_controller::{
-    find_installed_apps, find_matching_window, issue_exact_approval, ActionApprovalToken,
-    ComputerController, ComputerGuardError, DesktopAction, DesktopExecutionOutcome,
-    DesktopObservation, DesktopWindowSummary, GuardedComputerController, InstalledAppEntry,
-    PhysicalInputMonitor,
+    compact_cjk_ocr_spaces, find_installed_apps, find_matching_window, issue_exact_approval,
+    ActionApprovalToken, ComputerController, ComputerGuardError, DesktopAction,
+    DesktopExecutionOutcome, DesktopObservation, DesktopWindowSummary, GuardedComputerController,
+    InstalledAppEntry, OcrLine, PhysicalInputMonitor,
 };
 use crate::tools::{
     ApprovalRequest, Tool, ToolContext, ToolDuplicatePolicy, ToolRetryPolicy, ToolRuntimePolicy,
@@ -59,6 +59,9 @@ pub trait ComputerToolService {
     }
     fn evidence_dir(&self) -> Option<PathBuf> {
         None
+    }
+    async fn ocr_screenshot(&self, _path: &Path) -> Result<Vec<OcrLine>, String> {
+        Ok(Vec::new())
     }
 }
 
@@ -107,6 +110,10 @@ impl<C: ComputerController, M: PhysicalInputMonitor> ComputerToolService
 
     fn evidence_dir(&self) -> Option<PathBuf> {
         Some(self.policy().evidence_dir.clone())
+    }
+
+    async fn ocr_screenshot(&self, path: &Path) -> Result<Vec<OcrLine>, String> {
+        self.ocr_screenshot_guarded(path).await
     }
 }
 
@@ -319,6 +326,36 @@ fn path_within_allowed_roots(path: &Path, roots: &[PathBuf]) -> Option<PathBuf> 
     None
 }
 
+/// Find the best matching OCR line for `locate_target` (case-insensitive and CJK-space-insensitive).
+pub fn find_ocr_target_line<'a>(lines: &'a [OcrLine], target: &str) -> Option<&'a OcrLine> {
+    let needle = compact_cjk_ocr_spaces(target).to_lowercase();
+    if needle.is_empty() {
+        return None;
+    }
+    let mut best: Option<(u32, &'a OcrLine)> = None;
+    for line in lines {
+        let text = compact_cjk_ocr_spaces(&line.text).to_lowercase();
+        if text.is_empty() {
+            continue;
+        }
+        let score = if text == needle {
+            100
+        } else if text.starts_with(&needle) {
+            80
+        } else if text.contains(&needle) {
+            60
+        } else if text.chars().count() >= 2 && needle.contains(&text) {
+            40
+        } else {
+            0
+        };
+        if score > 0 && best.is_none_or(|(bs, _)| score > bs) {
+            best = Some((score, line));
+        }
+    }
+    best.map(|(_, line)| line)
+}
+
 fn format_desktop_observation(obs: &DesktopObservation) -> Value {
     let mut seen_lines = std::collections::HashSet::new();
     let mut text_lines = Vec::new();
@@ -525,9 +562,9 @@ impl Tool for ComputerObserveTool {
                     }
                     if is_uia_observation_sparse(&obs) {
                         let hint = if ctx.vision_provider.is_some() {
-                            "UIA control tree is sparse; call computer_inspect_screen(question=...) for on-demand VL visual reading or element coordinate localization."
+                            "UIA control tree is sparse; call computer_inspect_screen(question=..., locate_target=...) for VL vision reading or offline Windows OCR with DPI-exact coordinates."
                         } else {
-                            "UIA control tree is sparse and no VL vision model is configured (set vl_model / vl_base_url / vl_api_key in Settings -> 连接与媒体 to enable on-demand screen vision)."
+                            "UIA control tree is sparse; call computer_inspect_screen(question=..., locate_target=...) to extract text and DPI-exact click coordinates via built-in offline Windows OCR (no VL key required)."
                         };
                         obj.insert("vision_hint".to_string(), json!(hint));
                     }
@@ -865,7 +902,7 @@ impl Tool for ComputerInspectScreenTool {
     }
 
     fn description(&self) -> &str {
-        "On-demand VL vision fallback for inspecting a desktop screenshot (especially when computer_observe reports uia_sparse=true, or for canvas apps, WeChat PC, images, and popups). Optionally pass locate_target to map a UI element to DPI-exact screen (x, y) coordinates for computer_act(action='click_point')."
+        "Inspect a desktop screenshot when computer_observe reports uia_sparse=true (canvas apps, WeChat PC, popups, images). mode='auto' (default) uses the configured VL model if available, otherwise falls back automatically to free built-in offline Windows WinRT OCR (no API key required). Optionally pass locate_target to return DPI-exact screen coordinates mapped_point {x, y} for computer_act(action='click_point')."
     }
 
     fn parameters(&self) -> Value {
@@ -873,7 +910,8 @@ impl Tool for ComputerInspectScreenTool {
             "type": "object",
             "properties": {
                 "question": { "type": "string", "description": "What to read, analyze, or verify in the screenshot." },
-                "locate_target": { "type": "string", "description": "Optional UI element description to locate; returns mapped_point {x, y} in DPI-exact screen coordinates." },
+                "mode": { "type": "string", "enum": ["auto", "ocr", "vl"], "description": "Inspection backend: 'auto' uses VL if configured else free offline Windows OCR; 'ocr' forces local Windows OCR; 'vl' forces configured VL model." },
+                "locate_target": { "type": "string", "description": "Optional UI element label/description to locate; returns mapped_point {x, y} in DPI-exact screen coordinates." },
                 "screenshot_path": { "type": "string", "description": "Optional PNG screenshot path inside the evidence dir or workspace (defaults to the latest computer_observe screenshot)." },
                 "refresh_observe": { "type": "boolean", "description": "If true, capture a fresh computer_observe screenshot first (default false)." },
                 "target_hwnd": { "type": "integer", "description": "Optional target window HWND when refresh_observe=true." },
@@ -897,8 +935,24 @@ impl Tool for ComputerInspectScreenTool {
             Ok(q) => q,
             Err(err) => return format!("Error: {err}"),
         };
-        let Some(vision) = ctx.vision_provider.clone() else {
-            return "Error: no VL vision model is configured for on-demand screen inspection. Configure vl_model (plus vl_base_url / vl_api_key if separate from the main provider) in Settings -> 连接与媒体, or use a natively multimodal primary model.".to_string();
+        let mode = args
+            .get("mode")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "auto".to_string());
+        if !matches!(mode.as_str(), "auto" | "ocr" | "vl") {
+            return format!("Error: unsupported mode '{mode}'; expected 'auto', 'ocr', or 'vl'.");
+        }
+        let use_vl = match mode.as_str() {
+            "ocr" => false,
+            "vl" => {
+                if ctx.vision_provider.is_none() {
+                    return "Error: no VL vision model is configured for mode='vl'. Use mode='auto' or 'ocr' for free offline Windows OCR, or configure vl_model (plus vl_base_url / vl_api_key) in Settings -> 连接与媒体.".to_string();
+                }
+                true
+            }
+            _ => ctx.vision_provider.is_some(),
         };
 
         let locate_target = args
@@ -985,6 +1039,79 @@ impl Tool for ComputerInspectScreenTool {
         let Some((img_w, img_h)) = parse_png_dimensions(&bytes) else {
             return "Error: screenshot is not a valid PNG image.".to_string();
         };
+        let window_rect = obs.as_ref().map(|o| o.window_rect).unwrap_or([0, 0, 0, 0]);
+
+        if !use_vl {
+            let lines = match svc.ocr_screenshot(&safe_shot_path).await {
+                Ok(l) => l,
+                Err(err) => return format!("Error: offline Windows OCR failed: {err}"),
+            };
+            let mut ocr_text_parts = Vec::with_capacity(lines.len());
+            let mut ocr_lines = Vec::new();
+            let mut used_chars = 0usize;
+            for line in lines.iter().take(120) {
+                let text = compact_cjk_ocr_spaces(&line.text);
+                if text.is_empty() {
+                    continue;
+                }
+                if used_chars + text.chars().count() > 6_000 && !ocr_text_parts.is_empty() {
+                    break;
+                }
+                used_chars += text.chars().count();
+                ocr_text_parts.push(text.clone());
+                let cx = (line.bounds[0] as f64 + line.bounds[2] as f64) / 2.0;
+                let cy = (line.bounds[1] as f64 + line.bounds[3] as f64) / 2.0;
+                if let Some((sx, sy)) =
+                    map_image_point_to_screen(cx, cy, img_w, img_h, window_rect, false)
+                {
+                    ocr_lines.push(format!("{text} @ ({sx},{sy})"));
+                } else {
+                    ocr_lines.push(format!(
+                        "{text} [{},{},{},{}]",
+                        line.bounds[0], line.bounds[1], line.bounds[2], line.bounds[3]
+                    ));
+                }
+            }
+            let mut out = json!({
+                "status": "ok",
+                "backend": "windows_ocr",
+                "observation_id": obs.as_ref().map(|o| o.observation_id.as_str()),
+                "foreground_hwnd": obs.as_ref().map(|o| o.foreground_hwnd),
+                "window_rect": window_rect,
+                "image_size": [img_w, img_h],
+                "screenshot_path": safe_shot_path,
+                "line_count": lines.len(),
+                "ocr_text": ocr_text_parts.join("\n"),
+                "ocr_lines": ocr_lines,
+                "hint": "Use computer_act(action='click_point', x=..., y=...) with mapped_point or line coordinates.",
+            });
+            if let Some(target) = locate_target {
+                if let Some(matched) = find_ocr_target_line(&lines, target) {
+                    let cx = (matched.bounds[0] as f64 + matched.bounds[2] as f64) / 2.0;
+                    let cy = (matched.bounds[1] as f64 + matched.bounds[3] as f64) / 2.0;
+                    if let Some((sx, sy)) =
+                        map_image_point_to_screen(cx, cy, img_w, img_h, window_rect, false)
+                    {
+                        if let Some(obj) = out.as_object_mut() {
+                            obj.insert(
+                                "mapped_point".to_string(),
+                                json!({
+                                    "x": sx,
+                                    "y": sy,
+                                    "matched_text": compact_cjk_ocr_spaces(&matched.text),
+                                    "method": "windows_ocr",
+                                }),
+                            );
+                        }
+                    }
+                }
+            }
+            return out.to_string();
+        }
+
+        let Some(vision) = ctx.vision_provider.clone() else {
+            return "Error: no VL vision model is configured for mode='vl'.".to_string();
+        };
 
         let b64 = BASE64_STANDARD.encode(&bytes);
         let data_url = format!("data:image/png;base64,{b64}");
@@ -1015,9 +1142,9 @@ impl Tool for ComputerInspectScreenTool {
             return "Error: vision model returned an empty response.".to_string();
         }
 
-        let window_rect = obs.as_ref().map(|o| o.window_rect).unwrap_or([0, 0, 0, 0]);
         let mut out = json!({
             "status": "ok",
+            "backend": "vl",
             "model": vision.model(),
             "observation_id": obs.as_ref().map(|o| o.observation_id.as_str()),
             "foreground_hwnd": obs.as_ref().map(|o| o.foreground_hwnd),
@@ -1706,6 +1833,18 @@ mod tests {
             async fn execute(&self, _action: DesktopAction) -> Result<DesktopObservation, String> {
                 Ok(self.obs.clone())
             }
+            async fn ocr_screenshot(&self, _path: &Path) -> Result<Vec<OcrLine>, String> {
+                Ok(vec![
+                    OcrLine {
+                        text: "聊 天 记 录".into(),
+                        bounds: [100, 100, 300, 140],
+                    },
+                    OcrLine {
+                        text: "发 送 Send".into(),
+                        bounds: [400, 380, 600, 420],
+                    },
+                ])
+            }
         }
 
         let obs = DesktopObservation {
@@ -1732,7 +1871,9 @@ mod tests {
             ComputerPolicy::from_config(&cfg, &ws),
         ));
 
-        // 1. Without VL provider: observe flags sparse + inspect_screen fails gracefully.
+        // 1. Without VL provider: observe flags sparse and points to offline OCR;
+        //    mode="auto" falls back cleanly to Windows OCR and maps click coordinates;
+        //    mode="vl" still reports missing VL config explicitly.
         let ctx_no_vl = ToolContext::new(ws.clone(), SandboxPolicy::new(WORKSPACE_WRITE, &ws))
             .with_computer_service(svc.clone());
         let mut reg_no_vl = ToolRegistry::empty(ctx_no_vl);
@@ -1742,9 +1883,33 @@ mod tests {
         let obs_no_vl: Value =
             serde_json::from_str(&reg_no_vl.execute("computer_observe", &json!({})).await).unwrap();
         assert_eq!(obs_no_vl["uia_sparse"], true);
-        assert!(obs_no_vl["vision_hint"].as_str().unwrap().contains("vl_model"));
+        assert!(obs_no_vl["vision_hint"].as_str().unwrap().contains("Windows OCR"));
+
+        let ocr_out: Value = serde_json::from_str(
+            &reg_no_vl
+                .execute(
+                    "computer_inspect_screen",
+                    &json!({
+                        "question": "读取窗口内容并定位发送按钮",
+                        "locate_target": "发送",
+                    }),
+                )
+                .await,
+        )
+        .unwrap();
+        assert_eq!(ocr_out["status"], "ok");
+        assert_eq!(ocr_out["backend"], "windows_ocr");
+        assert_eq!(ocr_out["line_count"], 2);
+        assert!(ocr_out["ocr_text"].as_str().unwrap().contains("发送 Send"));
+        assert_eq!(ocr_out["mapped_point"]["x"], 700);
+        assert_eq!(ocr_out["mapped_point"]["y"], 500);
+        assert_eq!(ocr_out["mapped_point"]["method"], "windows_ocr");
+
         let missing_err = reg_no_vl
-            .execute("computer_inspect_screen", &json!({ "question": "有什么按钮" }))
+            .execute(
+                "computer_inspect_screen",
+                &json!({ "question": "有什么按钮", "mode": "vl" }),
+            )
             .await;
         assert!(missing_err.contains("no VL vision model"), "{missing_err}");
 

@@ -67,6 +67,14 @@ pub struct InstalledAppEntry {
     pub source: String,
 }
 
+/// One text line recognized by offline Windows WinRT OCR with image-pixel bounds.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OcrLine {
+    pub text: String,
+    /// `[left, top, right, bottom]` in captured image pixels.
+    pub bounds: [i32; 4],
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DesktopObservation {
     pub observation_id: String,
@@ -829,6 +837,43 @@ pub fn find_installed_apps<'a>(
     scored.into_iter().take(limit).map(|(_, app)| app).collect()
 }
 
+fn is_cjk_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{4E00}'..='\u{9FFF}'
+            | '\u{3400}'..='\u{4DBF}'
+            | '\u{3000}'..='\u{303F}'
+            | '\u{FF00}'..='\u{FFEF}'
+    )
+}
+
+/// Remove spaces inserted between adjacent CJK characters by Windows WinRT OCR
+/// (e.g. `"发 送 Send 123"` → `"发送 Send 123"`) while keeping normal ASCII spacing.
+pub fn compact_cjk_ocr_spaces(raw: &str) -> String {
+    let chars: Vec<char> = raw.trim().chars().collect();
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch.is_whitespace() {
+            let mut j = i;
+            while j < chars.len() && chars[j].is_whitespace() {
+                j += 1;
+            }
+            let prev_cjk = out.chars().last().is_some_and(is_cjk_char);
+            let next_cjk = chars.get(j).copied().is_some_and(is_cjk_char);
+            if !(prev_cjk && next_cjk) && !out.is_empty() && j < chars.len() {
+                out.push(' ');
+            }
+            i = j;
+        } else {
+            out.push(ch);
+            i += 1;
+        }
+    }
+    out
+}
+
 pub fn compute_uia_tree_digest(
     hwnd: u64,
     process_name: &str,
@@ -948,6 +993,10 @@ pub trait ComputerController {
     async fn discover_apps(&self) -> Result<Vec<InstalledAppEntry>, String> {
         Ok(Vec::new())
     }
+    /// Run built-in offline Windows WinRT OCR on a local screenshot PNG.
+    async fn ocr_screenshot(&self, _path: &Path) -> Result<Vec<OcrLine>, String> {
+        Ok(Vec::new())
+    }
 }
 
 pub struct GuardedComputerController<C: ComputerController, M: PhysicalInputMonitor> {
@@ -995,6 +1044,10 @@ impl<C: ComputerController, M: PhysicalInputMonitor> GuardedComputerController<C
 
     pub async fn discover_apps_guarded(&self) -> Result<Vec<InstalledAppEntry>, String> {
         self.inner.discover_apps().await
+    }
+
+    pub async fn ocr_screenshot_guarded(&self, path: &Path) -> Result<Vec<OcrLine>, String> {
+        self.inner.ocr_screenshot(path).await
     }
 
     fn check_human_preemption(&self) -> Result<InputActivitySnapshot, ComputerGuardError> {
@@ -1672,6 +1725,62 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
         } catch {}
         Write-JsonLine @{ ok = $true; apps = @($apps) }
       }
+      "ocr_image" {
+        $imgPath = [string]$req.path
+        if ([string]::IsNullOrWhiteSpace($imgPath) -or -not (Test-Path -LiteralPath $imgPath)) {
+          throw "OCR image path not found"
+        }
+        if ($null -eq $script:wcxOcrEngine) {
+          Add-Type -AssemblyName System.Runtime.WindowsRuntime
+          $script:wcxAsTask = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object { $_.Name -eq "AsTask" -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' })[0]
+          [void][Windows.Storage.StorageFile, Windows.Storage, ContentType = WindowsRuntime]
+          [void][Windows.Graphics.Imaging.BitmapDecoder, Windows.Graphics.Imaging, ContentType = WindowsRuntime]
+          [void][Windows.Media.Ocr.OcrEngine, Windows.Foundation, ContentType = WindowsRuntime]
+          $eng = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages()
+          if ($null -eq $eng) {
+            $lang = [Windows.Media.Ocr.OcrEngine]::AvailableRecognizerLanguages | Select-Object -First 1
+            if ($null -ne $lang) { $eng = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage($lang) }
+          }
+          if ($null -eq $eng) { throw "No Windows OCR language pack installed" }
+          $script:wcxOcrEngine = $eng
+        }
+        function Await-WcxWinRt($op, $resultType) {
+          $task = $script:wcxAsTask.MakeGenericMethod($resultType).Invoke($null, @($op))
+          $task.Wait() | Out-Null
+          return $task.Result
+        }
+        $stream = $null
+        $sbmp = $null
+        try {
+          $file = Await-WcxWinRt ([Windows.Storage.StorageFile]::GetFileFromPathAsync($imgPath)) ([Windows.Storage.StorageFile])
+          $stream = Await-WcxWinRt ($file.OpenAsync([Windows.Storage.FileAccessMode]::Read)) ([Windows.Storage.Streams.IRandomAccessStream])
+          $decoder = Await-WcxWinRt ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder])
+          $sbmp = Await-WcxWinRt ($decoder.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
+          $ocrRes = Await-WcxWinRt ($script:wcxOcrEngine.RecognizeAsync($sbmp)) ([Windows.Media.Ocr.OcrResult])
+          $ocrLines = New-Object System.Collections.ArrayList
+          foreach ($ln in $ocrRes.Lines) {
+            if ($ocrLines.Count -ge 160) { break }
+            $minX = 999999; $minY = 999999; $maxX = 0; $maxY = 0
+            foreach ($w in $ln.Words) {
+              $r = $w.BoundingRect
+              if ($r.X -lt $minX) { $minX = [int]$r.X }
+              if ($r.Y -lt $minY) { $minY = [int]$r.Y }
+              if (($r.X + $r.Width) -gt $maxX) { $maxX = [int]($r.X + $r.Width) }
+              if (($r.Y + $r.Height) -gt $maxY) { $maxY = [int]($r.Y + $r.Height) }
+            }
+            if ($maxX -gt $minX -and $maxY -gt $minY) {
+              [void]$ocrLines.Add([pscustomobject]@{
+                text = [string]$ln.Text
+                bounds = @($minX, $minY, $maxX, $maxY)
+              })
+            }
+          }
+          Write-JsonLine @{ ok = $true; lines = @($ocrLines) }
+        } finally {
+          if ($null -ne $sbmp) { $sbmp.Dispose() }
+          if ($null -ne $stream) { $stream.Dispose() }
+        }
+      }
       "launch_resolved" {
         $kind = [string]$req.launch_kind
         $target = [string]$req.target
@@ -2210,6 +2319,41 @@ impl ComputerController for WindowsComputerController {
         #[cfg(not(windows))]
         {
             Ok(Vec::new())
+        }
+    }
+
+    async fn ocr_screenshot(&self, path: &Path) -> Result<Vec<OcrLine>, String> {
+        #[cfg(windows)]
+        {
+            let raw = path.display().to_string();
+            let clean = raw.strip_prefix(r"\\?\").unwrap_or(&raw).to_string();
+            let resp = send_uia_worker_request(serde_json::json!({
+                "op": "ocr_image",
+                "path": clean,
+            }))
+            .await?;
+            let mut lines: Vec<OcrLine> = match resp.get("lines") {
+                Some(serde_json::Value::Array(arr)) => {
+                    serde_json::from_value(serde_json::Value::Array(arr.clone()))
+                        .unwrap_or_default()
+                }
+                Some(obj @ serde_json::Value::Object(_)) => {
+                    serde_json::from_value::<OcrLine>(obj.clone())
+                        .map(|l| vec![l])
+                        .unwrap_or_default()
+                }
+                _ => Vec::new(),
+            };
+            for line in &mut lines {
+                line.text = compact_cjk_ocr_spaces(&line.text);
+            }
+            lines.retain(|l| !l.text.is_empty());
+            Ok(lines)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = path;
+            Err("Windows offline OCR is only supported on Windows".to_string())
         }
     }
 

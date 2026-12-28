@@ -835,3 +835,13 @@ async fn guarded_launch_app_resolves_bilingual_alias_to_whitelisted_process_only
         .unwrap_err();
     assert!(matches!(err, ComputerGuardError::ProtectedWindowBlocked { .. }));
 }
+
+#[test]
+fn compact_cjk_ocr_spaces_removes_cjk_gaps_and_keeps_latin_spaces() {
+    assert_eq!(compact_cjk_ocr_spaces("发 送 Send 123"), "发送 Send 123");
+    assert_eq!(
+        compact_cjk_ocr_spaces("  确 定  保 存  Open File  "),
+        "确定 保存 Open File"
+    );
+    assert_eq!(compact_cjk_ocr_spaces("Hello   World"), "Hello World");
+}
