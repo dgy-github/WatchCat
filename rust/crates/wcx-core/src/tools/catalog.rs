@@ -178,8 +178,22 @@ fn tool_words(s: &str) -> Vec<String> {
             &["web", "fetch", "browser", "browser_observe", "browser_act", "browser_downloads"],
         ),
         (
-            &["桌面", "窗口", "点击", "截屏", "截图", "快捷键", "电脑", "控件", "自动化"],
-            &["computer", "computer_observe", "computer_act", "desktop", "window", "uia"],
+            &[
+                "桌面", "窗口", "点击", "截屏", "截图", "快捷键", "电脑", "控件", "自动化",
+                "打开软件", "启动应用", "应用", "微信", "看图", "识图", "视觉", "坐标",
+            ],
+            &[
+                "computer",
+                "computer_observe",
+                "computer_act",
+                "computer_apps",
+                "computer_inspect_screen",
+                "desktop",
+                "window",
+                "uia",
+                "vision",
+                "vl",
+            ],
         ),
         (
             &["终端", "命令", "脚本", "运行", "测试", "编译", "构建", "进程", "后台"],

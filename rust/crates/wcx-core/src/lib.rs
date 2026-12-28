@@ -93,7 +93,8 @@ pub use computer_controller::{
     Win32PhysicalInputMonitor, WindowsComputerController,
 };
 pub use computer_tools::{
-    computer_tools, ComputerActTool, ComputerObserveTool, ComputerToolService,
+    computer_tools, ComputerActTool, ComputerAppsTool, ComputerInspectScreenTool,
+    ComputerObserveTool, ComputerToolService,
 };
 pub use context_retrieval::{
     ContextRetriever, Layer as ContextLayer, RetrievalContextProvider, RetrievalResult,
@@ -207,8 +208,8 @@ pub use prompt::PromptAssembler;
 pub use runtime_assembly::{ConfiguredHarnessRuntime, RuntimeContextSources, RuntimeHostBindings};
 pub use runtime_profile::{
     install_llm_provider_factory, model_provider_from_config, model_supports_native_vision,
-    vision_provider_from_config, AgentRuntimeProfile, ConfiguredLlmProviderFactory,
-    RuntimePermissionProfile,
+    screen_vision_provider_from_config, vision_provider_from_config, AgentRuntimeProfile,
+    ConfiguredLlmProviderFactory, RuntimePermissionProfile,
 };
 pub use rust_analyzer::RustAnalyzerProvider;
 pub use session::{

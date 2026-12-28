@@ -274,6 +274,11 @@ impl ConfiguredHarnessRuntime {
             );
             context = context.with_computer_service(guarded);
         }
+        if self.cfg.computer.enabled || self.cfg.browser.enabled {
+            if let Some(vp) = crate::runtime_profile::screen_vision_provider_from_config(&self.cfg) {
+                context = context.with_vision_provider(vp);
+            }
+        }
         if let Some(grants) = bindings.grants {
             context = context.with_session_grants(grants);
         }

@@ -185,6 +185,41 @@ pub fn vision_provider_from_config(cfg: &Config) -> Option<Box<dyn Provider>> {
     ))
 }
 
+/// Build the optional vision provider for on-demand desktop/browser screenshot
+/// inspection (`computer_inspect_screen`). Unlike [`vision_provider_from_config`],
+/// this does not require `alibaba_attachment_parser_enabled`: an explicit
+/// `vl_model` is used whenever configured, otherwise a natively multimodal
+/// primary model (`gpt-5.6-*`, `gemini-*`, `*-vl`, `*vision*`) is reused.
+pub fn screen_vision_provider_from_config(cfg: &Config) -> Option<Rc<dyn Provider>> {
+    if !cfg.vl_model.trim().is_empty() {
+        let base_url = if cfg.vl_base_url.trim().is_empty() {
+            &cfg.base_url
+        } else {
+            &cfg.vl_base_url
+        };
+        let api_key = if cfg.vl_api_key.trim().is_empty() {
+            cfg.api_key.clone()
+        } else {
+            cfg.vl_api_key.clone()
+        };
+        let wrapped = crate::model_provider::CatalogAwareProvider::wrap(
+            Box::new(DeepSeekProvider::with_opts(
+                api_key.clone(),
+                base_url,
+                cfg.vl_model.clone(),
+                cfg.timeout_s as u64,
+                cfg.max_retries as u32,
+            )),
+            wcx_provider::ProviderCatalogRequest::new(base_url, "openai", Some(api_key)),
+        );
+        return Some(Rc::from(wrapped));
+    }
+    if model_supports_native_vision(&cfg.model) {
+        return Some(Rc::from(model_provider_from_config(cfg, cfg.model.clone())));
+    }
+    None
+}
+
 /// Conservative built-in capability catalog used before sending image blocks.
 /// Unknown model IDs fail closed and can opt into the local parser plugin.
 pub fn model_supports_native_vision(model: &str) -> bool {
@@ -499,5 +534,35 @@ mod tests {
         };
         install_llm_provider_factory(&mut legacy, legacy_cfg.clone(), legacy_cfg.model.clone());
         assert!(legacy.get("generate_image").is_some());
+    }
+
+    #[test]
+    fn screen_vision_provider_resolves_vl_model_or_native_vision_and_skips_text_only() {
+        let vl_cfg = Config {
+            alibaba_attachment_parser_enabled: false,
+            model: "deepseek-chat".into(),
+            vl_model: "qwen-vl-max".into(),
+            vl_api_key: "sk-vl".into(),
+            ..Default::default()
+        };
+        let vl = screen_vision_provider_from_config(&vl_cfg)
+            .expect("explicit vl_model should enable on-demand screen vision");
+        assert_eq!(vl.model(), "qwen-vl-max");
+
+        let native_cfg = Config {
+            model: "gemini-2.5-pro".into(),
+            vl_model: String::new(),
+            ..Default::default()
+        };
+        let native = screen_vision_provider_from_config(&native_cfg)
+            .expect("native vision primary model should be reused");
+        assert_eq!(native.model(), "gemini-2.5-pro");
+
+        let text_only_cfg = Config {
+            model: "deepseek-chat".into(),
+            vl_model: String::new(),
+            ..Default::default()
+        };
+        assert!(screen_vision_provider_from_config(&text_only_cfg).is_none());
     }
 }

@@ -347,7 +347,8 @@ cli_bin = ""                                # 可选；留空自动使用系统 
 | **实机联调与 Agent Mail CLI** | **三链路实机冒烟 & `agently_cli` OAuth 接入**：[smoke-live.py](../scripts/smoke-live.py)（隔离端口 CDP、只读 UIA、QQ IMAP/SMTP TLS、只读 `agently-cli`）、CI 上传 `wcx.exe` 产物（`03d0495`）、`preset = "agently_cli"` 传输后端（`098db5a`）与引用块 `[WCX-THREAD:id]` / `[WCX-DRAFT:id]` 多轮关联 | ✅ 已完成 | `direnjie@agent.qq.com` 实机收发闭环通过；四项本机冒烟脚本与全 3 个 CI job 绿灯，可下载含 `agently_cli` 的 `wcx.exe` |
 | **飞书实时 IM 通道 & GUI 闭环** | `wcx-config`/`wcx-core`/`wcx-cli` 接入 `lark-cli` WebSocket 实时通道（`5271f13`），以及 `Settings` / `AutomationSettings` / `PatrolPanel` 飞书配置与 `feishu_status` 在线探测 | ✅ 已完成 (本轮) | `allowed_open_ids` 严格区分大小写、`ok == true` 契约、私聊多轮 + 截图回传；前端与 Rust 校验全绿 |
 | **Computer Use 实机工程强化** | 窗口枚举/标题查找/`launch_app`（`8616013`）、Electron UIA 过滤与紧凑摘要（`cc56a57` / `79ca4da`）、压缩前超大输出归档兜底（`2b55cc0`）、Per-Monitor V2 DPI 与剪贴板中文输入及防自抢占（`6be44ce` / `ebdc867`）、常驻 UIA Worker 加速与 1920px 缩放（`7833d2c`）、`PrintWindow` 防遮挡截图（`381253c`） | ✅ 已完成 | 飞书指令实机操控 Teams 发消息、汇总群聊并回传无遮挡截图；全 3 个 CI job 绿灯 |
-| **后台常驻抗休眠断网加固** | `agently-cli` 进程内串行互斥 + `token storage lock` 退避重试、健康 `+watch` 期间降频 `+list` 对账、Windows 子进程树清理（`taskkill /T /F`）、`agently-cli` 与 `lark-cli` 仅在健康运行时长 `>= 15s` 后重置重连退避（`d36f78a`） | ✅ 已完成 (本轮) | 消除休眠/恢复期间并发 token 刷新导致的锁超时与 3s 高频重连风暴 |
+| **后台常驻抗休眠断网加固** | `agently-cli` 进程内串行互斥 + `token storage lock` 退避重试、健康 `+watch` 期间降频 `+list` 对账、Windows 子进程树清理（`taskkill /T /F`）、`agently-cli` 与 `lark-cli` 仅在健康运行时长 `>= 15s` 后重置重连退避（`d36f78a`） | ✅ 已完成 | 消除休眠/恢复期间并发 token 刷新导致的锁超时与 3s 高频重连风暴 |
+| **软件自动发现 & VL 视觉兜底** | Windows 开始菜单 `.lnk` / 注册表 `App Paths` / MSIX `Get-StartApps` 自动发现与中英文别名匹配（`computer_apps` + 智能白名单 `launch_app`，防欺骗性快捷方式），以及面向稀疏 UIA 窗口的按需 VL 视觉读图与 HiDPI 坐标映射（`computer_inspect_screen`） | ✅ 已完成 (本轮) | `launch_app` 校验真实 `.exe`/`AppID` 白名单；仅在 UIA 稀疏或显式请求时调用 VL 模型，截图路径严格限制在证据目录/工作区内 |
 
 ---
 

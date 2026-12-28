@@ -10,19 +10,26 @@
 //!   `require_approval = true`; otherwise stages an `.wcx/inbox` review card
 //!   and returns `[L1_DESKTOP_APPROVAL_REQUIRED]`.
 
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use async_trait::async_trait;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use base64::Engine;
 use serde_json::{json, Value};
 
 use crate::computer_controller::{
-    find_matching_window, issue_exact_approval, ActionApprovalToken, ComputerController,
-    ComputerGuardError, DesktopAction, DesktopExecutionOutcome, DesktopObservation,
-    DesktopWindowSummary, GuardedComputerController, PhysicalInputMonitor,
+    find_installed_apps, find_matching_window, issue_exact_approval, ActionApprovalToken,
+    ComputerController, ComputerGuardError, DesktopAction, DesktopExecutionOutcome,
+    DesktopObservation, DesktopWindowSummary, GuardedComputerController, InstalledAppEntry,
+    PhysicalInputMonitor,
 };
 use crate::tools::{
     ApprovalRequest, Tool, ToolContext, ToolDuplicatePolicy, ToolRetryPolicy, ToolRuntimePolicy,
 };
+
+const MAX_VL_SCREENSHOT_BYTES: usize = 6 * 1024 * 1024;
+const MAX_APPS_RETURNED: usize = 50;
 
 /// Object-safe host adapter implemented by [`GuardedComputerController<C, M>`].
 #[async_trait(?Send)]
@@ -42,6 +49,15 @@ pub trait ComputerToolService {
         Ok(Vec::new())
     }
     fn quick_foreground_check(&self) -> Option<(u64, String, String)> {
+        None
+    }
+    async fn discover_apps(&self) -> Result<Vec<InstalledAppEntry>, String> {
+        Ok(Vec::new())
+    }
+    fn is_installed_app_allowed(&self, _entry: &InstalledAppEntry) -> bool {
+        false
+    }
+    fn evidence_dir(&self) -> Option<PathBuf> {
         None
     }
 }
@@ -80,14 +96,33 @@ impl<C: ComputerController, M: PhysicalInputMonitor> ComputerToolService
     fn quick_foreground_check(&self) -> Option<(u64, String, String)> {
         self.quick_foreground_check_guarded()
     }
+
+    async fn discover_apps(&self) -> Result<Vec<InstalledAppEntry>, String> {
+        self.discover_apps_guarded().await
+    }
+
+    fn is_installed_app_allowed(&self, entry: &InstalledAppEntry) -> bool {
+        self.policy().is_installed_app_allowed(entry)
+    }
+
+    fn evidence_dir(&self) -> Option<PathBuf> {
+        Some(self.policy().evidence_dir.clone())
+    }
 }
 
 pub fn computer_tools() -> Vec<Box<dyn Tool>> {
-    vec![Box::new(ComputerObserveTool), Box::new(ComputerActTool)]
+    vec![
+        Box::new(ComputerObserveTool),
+        Box::new(ComputerActTool),
+        Box::new(ComputerAppsTool),
+        Box::new(ComputerInspectScreenTool),
+    ]
 }
 
 pub struct ComputerObserveTool;
 pub struct ComputerActTool;
+pub struct ComputerAppsTool;
+pub struct ComputerInspectScreenTool;
 
 fn computer_service(ctx: &ToolContext) -> Result<Rc<dyn ComputerToolService>, String> {
     ctx.computer_service
@@ -143,6 +178,145 @@ fn is_priority_input_control(short_type: &str, label: &str) -> bool {
             || lower.contains("send");
     }
     false
+}
+
+/// Return `true` when the UIA control tree is too sparse to rely on alone
+/// (e.g. canvas/self-drawn apps, WeChat PC, image messages, or web popups).
+pub fn is_uia_observation_sparse(obs: &DesktopObservation) -> bool {
+    if obs.elements.len() < 8 {
+        return true;
+    }
+    let mut has_interactive = false;
+    let mut total_label_chars = 0usize;
+    for el in &obs.elements {
+        let short_type = el
+            .control_type
+            .strip_prefix("ControlType.")
+            .unwrap_or(el.control_type.as_str());
+        if is_interactive_control_type(short_type) {
+            has_interactive = true;
+        }
+        total_label_chars += el.name.trim().chars().count();
+    }
+    !has_interactive && total_label_chars < 80
+}
+
+/// Parse `(width, height)` from a PNG file header (IHDR chunk).
+pub fn parse_png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    const PNG_SIG: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+    if bytes.len() < 24 || &bytes[0..8] != PNG_SIG || &bytes[12..16] != b"IHDR" {
+        return None;
+    }
+    let width = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+    let height = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+    if width == 0 || height == 0 {
+        return None;
+    }
+    Some((width, height))
+}
+
+/// Map a VL-localized point onto DPI-exact desktop screen coordinates using `window_rect`.
+/// When `normalized_1000` is true, `(img_x, img_y)` are interpreted in `[0, 1000]`.
+pub fn map_image_point_to_screen(
+    img_x: f64,
+    img_y: f64,
+    img_w: u32,
+    img_h: u32,
+    window_rect: [i32; 4],
+    normalized_1000: bool,
+) -> Option<(i32, i32)> {
+    let win_w = window_rect[2].saturating_sub(window_rect[0]);
+    let win_h = window_rect[3].saturating_sub(window_rect[1]);
+    if win_w <= 0 || win_h <= 0 || img_w == 0 || img_h == 0 {
+        return None;
+    }
+    if !img_x.is_finite() || !img_y.is_finite() {
+        return None;
+    }
+    let (rx, ry) = if normalized_1000 {
+        ((img_x / 1000.0).clamp(0.0, 1.0), (img_y / 1000.0).clamp(0.0, 1.0))
+    } else {
+        (
+            (img_x / img_w as f64).clamp(0.0, 1.0),
+            (img_y / img_h as f64).clamp(0.0, 1.0),
+        )
+    };
+    let sx = window_rect[0] + (rx * win_w as f64).round() as i32;
+    let sy = window_rect[1] + (ry * win_h as f64).round() as i32;
+    Some((sx, sy))
+}
+
+/// Extract optional VL-reported coordinate JSON (`{"x": ..., "y": ..., "coord_space": ...}`)
+/// from model text (including inside fenced code blocks).
+/// Returns `(x, y, normalized_1000)`.
+pub fn extract_vl_point_coords(text: &str) -> Option<(f64, f64, bool)> {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'{' {
+            let mut depth = 0usize;
+            let mut end = None;
+            let mut j = i;
+            let mut in_str = false;
+            let mut escape = false;
+            while j < bytes.len() {
+                let b = bytes[j];
+                if in_str {
+                    if escape {
+                        escape = false;
+                    } else if b == b'\\' {
+                        escape = true;
+                    } else if b == b'"' {
+                        in_str = false;
+                    }
+                } else {
+                    match b {
+                        b'"' => in_str = true,
+                        b'{' => depth += 1,
+                        b'}' => {
+                            depth = depth.saturating_sub(1);
+                            if depth == 0 {
+                                end = Some(j);
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                j += 1;
+            }
+            if let Some(end_idx) = end {
+                let slice = &text[i..=end_idx];
+                if let Ok(val) = serde_json::from_str::<Value>(slice) {
+                    if let (Some(x), Some(y)) = (
+                        val.get("x").and_then(Value::as_f64),
+                        val.get("y").and_then(Value::as_f64),
+                    ) {
+                        let normalized_1000 = val
+                            .get("coord_space")
+                            .and_then(Value::as_str)
+                            .map(|s| !s.eq_ignore_ascii_case("image_pixels"))
+                            .unwrap_or(true);
+                        return Some((x, y, normalized_1000));
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn path_within_allowed_roots(path: &Path, roots: &[PathBuf]) -> Option<PathBuf> {
+    let canon = path.canonicalize().ok()?;
+    for root in roots {
+        if let Ok(canon_root) = root.canonicalize() {
+            if canon.starts_with(&canon_root) {
+                return Some(canon);
+            }
+        }
+    }
+    None
 }
 
 fn format_desktop_observation(obs: &DesktopObservation) -> Value {
@@ -204,6 +378,8 @@ fn format_desktop_observation(obs: &DesktopObservation) -> Value {
         "visible_text": visible_text,
         "elements": compact_elements,
         "screenshot_path": obs.screenshot_path,
+        "window_rect": obs.window_rect,
+        "uia_sparse": is_uia_observation_sparse(obs),
         "timestamp_ms": obs.timestamp_ms,
     })
 }
@@ -346,6 +522,14 @@ impl Tool for ComputerObserveTool {
                                 json!(actual_proc),
                             );
                         }
+                    }
+                    if is_uia_observation_sparse(&obs) {
+                        let hint = if ctx.vision_provider.is_some() {
+                            "UIA control tree is sparse; call computer_inspect_screen(question=...) for on-demand VL visual reading or element coordinate localization."
+                        } else {
+                            "UIA control tree is sparse and no VL vision model is configured (set vl_model / vl_base_url / vl_api_key in Settings -> 连接与媒体 to enable on-demand screen vision)."
+                        };
+                        obj.insert("vision_hint".to_string(), json!(hint));
                     }
                     if include_windows {
                         let capped: Vec<&DesktopWindowSummary> =
@@ -594,6 +778,280 @@ fn parse_desktop_action(args: &Value) -> Result<DesktopAction, String> {
             delta_y: required_i32(args, "delta_y")?,
         }),
         other => Err(format!("unsupported desktop action '{other}'")),
+    }
+}
+
+#[async_trait(?Send)]
+impl Tool for ComputerAppsTool {
+    fn name(&self) -> &str {
+        "computer_apps"
+    }
+
+    fn description(&self) -> &str {
+        "Discover installed Windows desktop applications from Start Menu shortcuts, Registry App Paths, and MSIX/UWP Get-StartApps. Supports bilingual CN/EN queries (e.g. '微信', 'Teams', '记事本', 'Excel') and reports whether each app is permitted by computer.allowed_processes for computer_act(action='launch_app')."
+    }
+
+    fn parameters(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "query": { "type": "string", "description": "Optional CN/EN app name or process query (e.g. '微信', 'Microsoft Teams', 'notepad')." },
+                "limit": { "type": "integer", "description": "Max apps to return (default 20, range 1..=50)." },
+                "allowed_only": { "type": "boolean", "description": "If true, return only apps permitted by computer.allowed_processes (default false)." }
+            }
+        })
+    }
+
+    fn read_only(&self) -> bool {
+        true
+    }
+
+    async fn execute(&self, ctx: &ToolContext, args: &Value) -> String {
+        let svc = match computer_service(ctx) {
+            Ok(s) => s,
+            Err(err) => return format!("Error: {err}"),
+        };
+        let query = args
+            .get("query")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let limit = args
+            .get("limit")
+            .and_then(Value::as_u64)
+            .unwrap_or(20)
+            .clamp(1, MAX_APPS_RETURNED as u64) as usize;
+        let allowed_only = args
+            .get("allowed_only")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+
+        let all_apps = match svc.discover_apps().await {
+            Ok(apps) => apps,
+            Err(err) => return format!("Error: failed to discover installed apps: {err}"),
+        };
+        let candidates = find_installed_apps(&all_apps, query, MAX_APPS_RETURNED);
+        let mut results = Vec::new();
+        for app in candidates {
+            let allowed = svc.is_installed_app_allowed(app);
+            if allowed_only && !allowed {
+                continue;
+            }
+            results.push(json!({
+                "display_name": app.display_name,
+                "process_name": app.process_name,
+                "launch_kind": app.launch_kind,
+                "launch_target": app.launch_target,
+                "source": app.source,
+                "allowed": allowed,
+            }));
+            if results.len() >= limit {
+                break;
+            }
+        }
+        json!({
+            "count": results.len(),
+            "apps": results,
+            "hint": "Call computer_act(action='launch_app', app_name=...) using an app with allowed=true.",
+        })
+        .to_string()
+    }
+}
+
+#[async_trait(?Send)]
+impl Tool for ComputerInspectScreenTool {
+    fn name(&self) -> &str {
+        "computer_inspect_screen"
+    }
+
+    fn description(&self) -> &str {
+        "On-demand VL vision fallback for inspecting a desktop screenshot (especially when computer_observe reports uia_sparse=true, or for canvas apps, WeChat PC, images, and popups). Optionally pass locate_target to map a UI element to DPI-exact screen (x, y) coordinates for computer_act(action='click_point')."
+    }
+
+    fn parameters(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "question": { "type": "string", "description": "What to read, analyze, or verify in the screenshot." },
+                "locate_target": { "type": "string", "description": "Optional UI element description to locate; returns mapped_point {x, y} in DPI-exact screen coordinates." },
+                "screenshot_path": { "type": "string", "description": "Optional PNG screenshot path inside the evidence dir or workspace (defaults to the latest computer_observe screenshot)." },
+                "refresh_observe": { "type": "boolean", "description": "If true, capture a fresh computer_observe screenshot first (default false)." },
+                "target_hwnd": { "type": "integer", "description": "Optional target window HWND when refresh_observe=true." },
+                "process_name": { "type": "string", "description": "Optional process filter when refresh_observe=true." },
+                "window_title_contains": { "type": "string", "description": "Optional window title filter when refresh_observe=true." }
+            },
+            "required": ["question"]
+        })
+    }
+
+    fn read_only(&self) -> bool {
+        true
+    }
+
+    async fn execute(&self, ctx: &ToolContext, args: &Value) -> String {
+        let svc = match computer_service(ctx) {
+            Ok(s) => s,
+            Err(err) => return format!("Error: {err}"),
+        };
+        let question = match required_str(args, "question") {
+            Ok(q) => q,
+            Err(err) => return format!("Error: {err}"),
+        };
+        let Some(vision) = ctx.vision_provider.clone() else {
+            return "Error: no VL vision model is configured for on-demand screen inspection. Configure vl_model (plus vl_base_url / vl_api_key if separate from the main provider) in Settings -> 连接与媒体, or use a natively multimodal primary model.".to_string();
+        };
+
+        let locate_target = args
+            .get("locate_target")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let refresh = args
+            .get("refresh_observe")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+
+        let obs = if refresh || (args.get("screenshot_path").is_none() && svc.last_observation().is_none()) {
+            let explicit_hwnd = args.get("target_hwnd").and_then(Value::as_u64);
+            let proc_filter = args
+                .get("process_name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let title_filter = args
+                .get("window_title_contains")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let target_hwnd = if let Some(h) = explicit_hwnd {
+                Some(h)
+            } else if proc_filter.is_some() || title_filter.is_some() {
+                svc.list_windows()
+                    .ok()
+                    .and_then(|wins| find_matching_window(&wins, proc_filter, title_filter).map(|w| w.hwnd))
+            } else {
+                None
+            };
+            match svc.observe(target_hwnd).await {
+                Ok(o) => Some(o),
+                Err(err) => return format!("Error: failed to observe window before vision inspect: {err}"),
+            }
+        } else {
+            svc.last_observation()
+        };
+
+        let raw_shot_path = match args
+            .get("screenshot_path")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(p) => PathBuf::from(p),
+            None => match &obs {
+                Some(o) if !o.screenshot_path.as_os_str().is_empty() => o.screenshot_path.clone(),
+                _ => {
+                    return "Error: no screenshot available; call computer_observe first or pass refresh_observe=true."
+                        .to_string();
+                }
+            },
+        };
+
+        let mut allowed_roots = vec![ctx.workspace.clone()];
+        if let Some(ev_dir) = svc.evidence_dir() {
+            allowed_roots.push(ev_dir);
+        }
+        let Some(safe_shot_path) = path_within_allowed_roots(&raw_shot_path, &allowed_roots) else {
+            return format!(
+                "Error: screenshot_path '{}' is outside the computer evidence dir and workspace.",
+                raw_shot_path.display()
+            );
+        };
+
+        let bytes = match std::fs::read(&safe_shot_path) {
+            Ok(b) => b,
+            Err(err) => return format!("Error: failed to read screenshot '{}': {err}", safe_shot_path.display()),
+        };
+        if bytes.is_empty() {
+            return "Error: screenshot is empty (window may be occluded and PrintWindow failed). Bring the window to the front first."
+                .to_string();
+        }
+        if bytes.len() > MAX_VL_SCREENSHOT_BYTES {
+            return format!(
+                "Error: screenshot exceeds {} MB limit ({} bytes).",
+                MAX_VL_SCREENSHOT_BYTES / (1024 * 1024),
+                bytes.len()
+            );
+        }
+        let Some((img_w, img_h)) = parse_png_dimensions(&bytes) else {
+            return "Error: screenshot is not a valid PNG image.".to_string();
+        };
+
+        let b64 = BASE64_STANDARD.encode(&bytes);
+        let data_url = format!("data:image/png;base64,{b64}");
+        let system_prompt = "You are a precise desktop UI vision inspector. Answer concisely and factually based strictly on visible pixels in the screenshot. Never fabricate hidden text.";
+        let user_prompt = if let Some(target) = locate_target {
+            format!(
+                "{question}\n\nAlso locate this UI element: \"{target}\".\nIf visible, append a single JSON object on its own line with normalized coordinates in 0..1000 relative to the image width/height:\n{{\"x\": <0..1000>, \"y\": <0..1000>, \"coord_space\": \"normalized_1000\"}}"
+            )
+        } else {
+            question
+        };
+        let messages = vec![
+            json!({
+                "role": "system",
+                "content": system_prompt,
+            }),
+            json!({
+                "role": "user",
+                "content": [
+                    { "type": "text", "text": user_prompt },
+                    { "type": "image_url", "image_url": { "url": data_url } }
+                ]
+            }),
+        ];
+        let resp = vision.chat(&messages, &[], None).await;
+        let analysis = resp.content.trim().to_string();
+        if analysis.is_empty() {
+            return "Error: vision model returned an empty response.".to_string();
+        }
+
+        let window_rect = obs.as_ref().map(|o| o.window_rect).unwrap_or([0, 0, 0, 0]);
+        let mut out = json!({
+            "status": "ok",
+            "model": vision.model(),
+            "observation_id": obs.as_ref().map(|o| o.observation_id.as_str()),
+            "foreground_hwnd": obs.as_ref().map(|o| o.foreground_hwnd),
+            "window_rect": window_rect,
+            "image_size": [img_w, img_h],
+            "screenshot_path": safe_shot_path,
+            "analysis": analysis,
+        });
+        if locate_target.is_some() {
+            if let Some((lx, ly, normalized_1000)) = extract_vl_point_coords(&analysis) {
+                if let Some((sx, sy)) = map_image_point_to_screen(
+                    lx,
+                    ly,
+                    img_w,
+                    img_h,
+                    window_rect,
+                    normalized_1000,
+                ) {
+                    if let Some(obj) = out.as_object_mut() {
+                        obj.insert(
+                            "mapped_point".to_string(),
+                            json!({
+                                "x": sx,
+                                "y": sy,
+                                "raw_x": lx,
+                                "raw_y": ly,
+                                "coord_space": if normalized_1000 { "normalized_1000" } else { "image_pixels" },
+                            }),
+                        );
+                    }
+                }
+            }
+        }
+        out.to_string()
     }
 }
 
@@ -1076,5 +1534,260 @@ mod tests {
         assert_eq!(parsed["is_foreground"], false);
         assert_eq!(parsed["actual_foreground_hwnd"], 999);
         assert_eq!(parsed["actual_foreground_process"], "chrome.exe");
+    }
+
+    struct FakeVisionProvider {
+        model_name: String,
+        reply: String,
+        saw_image: Rc<Cell<bool>>,
+    }
+
+    #[async_trait(?Send)]
+    impl crate::Provider for FakeVisionProvider {
+        fn model(&self) -> &str {
+            &self.model_name
+        }
+        async fn chat(
+            &self,
+            messages: &[Value],
+            _tools: &[Value],
+            _reasoning: Option<&str>,
+        ) -> wcx_provider::ModelResponse {
+            let has_img = messages.iter().any(|m| {
+                m.get("content")
+                    .and_then(Value::as_array)
+                    .is_some_and(|arr| {
+                        arr.iter().any(|b| {
+                            b.get("image_url")
+                                .and_then(|u| u.get("url"))
+                                .and_then(Value::as_str)
+                                .is_some_and(|s| s.starts_with("data:image/png;base64,"))
+                        })
+                    })
+            });
+            self.saw_image.set(has_img);
+            wcx_provider::ModelResponse {
+                content: self.reply.clone(),
+                finish_reason: "stop".into(),
+                ..Default::default()
+            }
+        }
+    }
+
+    fn make_minimal_png(width: u32, height: u32) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(24);
+        bytes.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        bytes.extend_from_slice(&13u32.to_be_bytes());
+        bytes.extend_from_slice(b"IHDR");
+        bytes.extend_from_slice(&width.to_be_bytes());
+        bytes.extend_from_slice(&height.to_be_bytes());
+        bytes
+    }
+
+    #[test]
+    fn png_dimension_parser_and_hidpi_screen_coordinate_mapping() {
+        let png = make_minimal_png(1920, 1080);
+        assert_eq!(parse_png_dimensions(&png), Some((1920, 1080)));
+        assert_eq!(parse_png_dimensions(b"not-a-png"), None);
+
+        // 200% HiDPI window located at (100, 200) with physical size 2400x1600,
+        // while screenshot was downscaled to 1920x1280.
+        let rect = [100, 200, 2500, 1800];
+        assert_eq!(
+            map_image_point_to_screen(500.0, 250.0, 1920, 1280, rect, true),
+            Some((1300, 600))
+        );
+        assert_eq!(
+            map_image_point_to_screen(960.0, 320.0, 1920, 1280, rect, false),
+            Some((1300, 600))
+        );
+        assert_eq!(
+            extract_vl_point_coords("点击这里\n```json\n{\"x\": 512, \"y\": 780, \"coord_space\": \"normalized_1000\"}\n```"),
+            Some((512.0, 780.0, true))
+        );
+    }
+
+    #[tokio::test]
+    async fn computer_apps_tool_lists_discovered_apps_with_whitelist_flags() {
+        struct AppListDesktop {
+            obs: DesktopObservation,
+        }
+        #[async_trait(?Send)]
+        impl ComputerController for AppListDesktop {
+            async fn observe(&self, _target_hwnd: Option<u64>) -> Result<DesktopObservation, String> {
+                Ok(self.obs.clone())
+            }
+            async fn execute(&self, _action: DesktopAction) -> Result<DesktopObservation, String> {
+                Ok(self.obs.clone())
+            }
+            async fn discover_apps(&self) -> Result<Vec<InstalledAppEntry>, String> {
+                Ok(vec![
+                    InstalledAppEntry {
+                        display_name: "微信".into(),
+                        process_name: "WeChat.exe".into(),
+                        launch_target: r"C:\WeChat\WeChat.exe".into(),
+                        launch_kind: "exe".into(),
+                        source: "start_menu".into(),
+                    },
+                    InstalledAppEntry {
+                        display_name: "记事本".into(),
+                        process_name: "notepad.exe".into(),
+                        launch_target: r"C:\Windows\notepad.exe".into(),
+                        launch_kind: "exe".into(),
+                        source: "app_paths".into(),
+                    },
+                ])
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().to_path_buf();
+        let obs = DesktopObservation {
+            observation_id: "dobs-apps".into(),
+            foreground_hwnd: 1,
+            process_name: "notepad.exe".into(),
+            window_title: "Draft".into(),
+            uia_tree_digest: "d".into(),
+            screen_hash: "s".into(),
+            elements: Vec::new(),
+            screenshot_path: PathBuf::new(),
+            window_rect: [0, 0, 1000, 800],
+            timestamp_ms: 1,
+        };
+        let cfg = ComputerConfig {
+            enabled: true,
+            allowed_processes: vec!["notepad.exe".into()],
+            require_approval: false,
+            ..ComputerConfig::default()
+        };
+        let svc = Rc::new(GuardedComputerController::new(
+            AppListDesktop { obs },
+            QuietMonitor,
+            ComputerPolicy::from_config(&cfg, &ws),
+        ));
+        let ctx = ToolContext::new(ws.clone(), SandboxPolicy::new(WORKSPACE_WRITE, &ws))
+            .with_computer_service(svc);
+        let mut reg = ToolRegistry::empty(ctx);
+        for tool in computer_tools() {
+            reg.register(tool);
+        }
+
+        let out = reg.execute("computer_apps", &json!({})).await;
+        let parsed: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(parsed["count"], 2);
+        let apps = parsed["apps"].as_array().unwrap();
+        let wechat = apps.iter().find(|a| a["process_name"] == "WeChat.exe").unwrap();
+        let notepad = apps.iter().find(|a| a["process_name"] == "notepad.exe").unwrap();
+        assert_eq!(wechat["allowed"], false);
+        assert_eq!(notepad["allowed"], true);
+    }
+
+    #[tokio::test]
+    async fn computer_observe_flags_sparse_uia_and_inspect_screen_uses_vl_safely() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().to_path_buf();
+        let outside = tempfile::tempdir().unwrap();
+        let outside_png = outside.path().join("secret.png");
+        std::fs::write(&outside_png, make_minimal_png(100, 100)).unwrap();
+
+        let ev_dir = ws.join("evidence");
+        std::fs::create_dir_all(&ev_dir).unwrap();
+        let shot = ev_dir.join("sparse.png");
+        std::fs::write(&shot, make_minimal_png(1000, 800)).unwrap();
+
+        struct SparseDesktop {
+            obs: DesktopObservation,
+        }
+        #[async_trait(?Send)]
+        impl ComputerController for SparseDesktop {
+            async fn observe(&self, _target_hwnd: Option<u64>) -> Result<DesktopObservation, String> {
+                Ok(self.obs.clone())
+            }
+            async fn execute(&self, _action: DesktopAction) -> Result<DesktopObservation, String> {
+                Ok(self.obs.clone())
+            }
+        }
+
+        let obs = DesktopObservation {
+            observation_id: "dobs-sparse".into(),
+            foreground_hwnd: 55,
+            process_name: "WeChat.exe".into(),
+            window_title: "微信".into(),
+            uia_tree_digest: "d".into(),
+            screen_hash: "s".into(),
+            elements: Vec::new(),
+            screenshot_path: shot.clone(),
+            window_rect: [200, 100, 1200, 900],
+            timestamp_ms: 1,
+        };
+        let cfg = ComputerConfig {
+            enabled: true,
+            evidence_dir: Some(ev_dir),
+            require_approval: false,
+            ..ComputerConfig::default()
+        };
+        let svc = Rc::new(GuardedComputerController::new(
+            SparseDesktop { obs },
+            QuietMonitor,
+            ComputerPolicy::from_config(&cfg, &ws),
+        ));
+
+        // 1. Without VL provider: observe flags sparse + inspect_screen fails gracefully.
+        let ctx_no_vl = ToolContext::new(ws.clone(), SandboxPolicy::new(WORKSPACE_WRITE, &ws))
+            .with_computer_service(svc.clone());
+        let mut reg_no_vl = ToolRegistry::empty(ctx_no_vl);
+        for tool in computer_tools() {
+            reg_no_vl.register(tool);
+        }
+        let obs_no_vl: Value =
+            serde_json::from_str(&reg_no_vl.execute("computer_observe", &json!({})).await).unwrap();
+        assert_eq!(obs_no_vl["uia_sparse"], true);
+        assert!(obs_no_vl["vision_hint"].as_str().unwrap().contains("vl_model"));
+        let missing_err = reg_no_vl
+            .execute("computer_inspect_screen", &json!({ "question": "有什么按钮" }))
+            .await;
+        assert!(missing_err.contains("no VL vision model"), "{missing_err}");
+
+        // 2. With VL provider: blocks outside paths, calls VL, and maps coordinates to screen.
+        let saw_image = Rc::new(Cell::new(false));
+        let vp: Rc<dyn crate::Provider> = Rc::new(FakeVisionProvider {
+            model_name: "qwen-vl-max".into(),
+            reply: "看到发送按钮在右下角\n{\"x\": 500, \"y\": 500, \"coord_space\": \"normalized_1000\"}".into(),
+            saw_image: saw_image.clone(),
+        });
+        let ctx_vl = ToolContext::new(ws.clone(), SandboxPolicy::new(WORKSPACE_WRITE, &ws))
+            .with_computer_service(svc)
+            .with_vision_provider(vp);
+        let mut reg_vl = ToolRegistry::empty(ctx_vl);
+        for tool in computer_tools() {
+            reg_vl.register(tool);
+        }
+        let blocked = reg_vl
+            .execute(
+                "computer_inspect_screen",
+                &json!({
+                    "question": "读取",
+                    "screenshot_path": outside_png.display().to_string(),
+                }),
+            )
+            .await;
+        assert!(blocked.contains("outside the computer evidence dir"), "{blocked}");
+
+        let ok_out: Value = serde_json::from_str(
+            &reg_vl
+                .execute(
+                    "computer_inspect_screen",
+                    &json!({
+                        "question": "找到发送按钮",
+                        "locate_target": "发送按钮",
+                    }),
+                )
+                .await,
+        )
+        .unwrap();
+        assert_eq!(ok_out["status"], "ok");
+        assert!(saw_image.get());
+        assert_eq!(ok_out["mapped_point"]["x"], 700);
+        assert_eq!(ok_out["mapped_point"]["y"], 500);
     }
 }
