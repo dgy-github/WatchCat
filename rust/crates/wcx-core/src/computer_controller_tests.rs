@@ -87,6 +87,7 @@ fn make_desktop_obs(
         screen_hash: screen_hash.into(),
         elements,
         screenshot_path: PathBuf::from(format!("{id}.png")),
+        window_rect: [0, 0, 1280, 800],
         timestamp_ms: 1_798_000_000_000,
     }
 }
@@ -654,4 +655,183 @@ async fn quick_foreground_check_skips_preflight_observe_and_blocks_switched_wind
         .unwrap_err();
     assert!(matches!(err, ComputerGuardError::DesktopDrift { .. }));
     assert_eq!(guard.inner.base.executed_count(), 1);
+}
+
+#[test]
+fn installed_app_discovery_matches_bilingual_aliases_and_ranks_exact_first() {
+    let apps = vec![
+        InstalledAppEntry {
+            display_name: "WeChat Helper".into(),
+            process_name: "WeChatAppEx.exe".into(),
+            launch_target: r"C:\WeChat\WeChatAppEx.exe".into(),
+            launch_kind: "exe".into(),
+            source: "start_menu".into(),
+        },
+        InstalledAppEntry {
+            display_name: "微信".into(),
+            process_name: "WeChat.exe".into(),
+            launch_target: r"C:\WeChat\WeChat.exe".into(),
+            launch_kind: "exe".into(),
+            source: "start_menu".into(),
+        },
+        InstalledAppEntry {
+            display_name: "Microsoft Teams".into(),
+            process_name: "ms-teams.exe".into(),
+            launch_target: "MSTeams_8wekyb3d8bbwe!MSTeams".into(),
+            launch_kind: "app_id".into(),
+            source: "start_apps".into(),
+        },
+        InstalledAppEntry {
+            display_name: "记事本".into(),
+            process_name: "notepad.exe".into(),
+            launch_target: r"C:\Windows\notepad.exe".into(),
+            launch_kind: "exe".into(),
+            source: "app_paths".into(),
+        },
+    ];
+    let wechat_hits = find_installed_apps(&apps, Some("微信"), 5);
+    assert_eq!(wechat_hits[0].process_name, "WeChat.exe");
+    let en_hits = find_installed_apps(&apps, Some("wechat"), 5);
+    assert_eq!(en_hits[0].process_name, "WeChat.exe");
+    let teams_hits = find_installed_apps(&apps, Some("Microsoft Teams"), 5);
+    assert_eq!(teams_hits[0].process_name, "ms-teams.exe");
+    let note_hits = find_installed_apps(&apps, Some("记事本"), 5);
+    assert_eq!(note_hits[0].process_name, "notepad.exe");
+}
+
+#[test]
+fn resolved_app_launch_blocks_deceptive_shortcut_and_allows_whitelisted_entries() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = ComputerConfig {
+        enabled: true,
+        allowed_processes: vec!["notepad.exe".into(), "ms-teams.exe".into()],
+        require_approval: false,
+        ..ComputerConfig::default()
+    };
+    let pol = ComputerPolicy::from_config(&cfg, tmp.path());
+
+    // Deceptive .lnk claiming to be Notepad but actually launching powershell.exe.
+    let evil = InstalledAppEntry {
+        display_name: "Notepad".into(),
+        process_name: "notepad.exe".into(),
+        launch_target: r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe".into(),
+        launch_kind: "exe".into(),
+        source: "start_menu".into(),
+    };
+    assert!(pol.check_resolved_app_launch(&evil).is_err());
+
+    // Safe whitelisted exe.
+    let ok_exe = InstalledAppEntry {
+        display_name: "记事本".into(),
+        process_name: "notepad.exe".into(),
+        launch_target: r"C:\Windows\System32\notepad.exe".into(),
+        launch_kind: "exe".into(),
+        source: "start_menu".into(),
+    };
+    assert_eq!(pol.check_resolved_app_launch(&ok_exe).unwrap(), "notepad");
+
+    // Safe whitelisted MSIX/UWP AppID.
+    let ok_msix = InstalledAppEntry {
+        display_name: "Microsoft Teams".into(),
+        process_name: String::new(),
+        launch_target: "MSTeams_8wekyb3d8bbwe!MSTeams".into(),
+        launch_kind: "app_id".into(),
+        source: "start_apps".into(),
+    };
+    assert_eq!(pol.check_resolved_app_launch(&ok_msix).unwrap(), "ms-teams");
+
+    // Injection chars inside app_id must fail closed.
+    let evil_msix = InstalledAppEntry {
+        display_name: "Teams".into(),
+        process_name: "ms-teams.exe".into(),
+        launch_target: "MSTeams & calc.exe".into(),
+        launch_kind: "app_id".into(),
+        source: "start_apps".into(),
+    };
+    assert!(pol.check_resolved_app_launch(&evil_msix).is_err());
+}
+
+#[tokio::test]
+async fn guarded_launch_app_resolves_bilingual_alias_to_whitelisted_process_only() {
+    struct AppDesktop {
+        base: FakeDesktop,
+        apps: Vec<InstalledAppEntry>,
+    }
+    #[async_trait(?Send)]
+    impl ComputerController for AppDesktop {
+        async fn observe(&self, target_hwnd: Option<u64>) -> Result<DesktopObservation, String> {
+            self.base.observe(target_hwnd).await
+        }
+        async fn execute(&self, action: DesktopAction) -> Result<DesktopObservation, String> {
+            self.base.execute(action).await
+        }
+        async fn discover_apps(&self) -> Result<Vec<InstalledAppEntry>, String> {
+            Ok(self.apps.clone())
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = ComputerConfig {
+        enabled: true,
+        allowed_processes: vec!["notepad.exe".into()],
+        require_approval: false,
+        ..ComputerConfig::default()
+    };
+    let snap = Rc::new(Cell::new(InputActivitySnapshot {
+        last_input_tick: 100,
+        idle_ms: 10_000,
+    }));
+    let obs = make_desktop_obs("d1", 1, "notepad.exe", "记事本", "h1", sample_uia());
+    let guard = GuardedComputerController::new(
+        AppDesktop {
+            base: FakeDesktop::new(obs),
+            apps: vec![
+                InstalledAppEntry {
+                    display_name: "记事本".into(),
+                    process_name: "notepad.exe".into(),
+                    launch_target: r"C:\Windows\notepad.exe".into(),
+                    launch_kind: "exe".into(),
+                    source: "start_menu".into(),
+                },
+                InstalledAppEntry {
+                    display_name: "微信".into(),
+                    process_name: "WeChat.exe".into(),
+                    launch_target: r"C:\WeChat\WeChat.exe".into(),
+                    launch_kind: "exe".into(),
+                    source: "start_menu".into(),
+                },
+            ],
+        },
+        FakeMonitor { snap },
+        ComputerPolicy::from_config(&cfg, tmp.path()),
+    );
+
+    // Allowed alias resolves to canonical process name "notepad.exe".
+    guard
+        .execute_guarded(
+            DesktopAction::LaunchApp {
+                app_name: "记事本".into(),
+            },
+            None,
+        )
+        .await
+        .expect("whitelisted alias should launch");
+    assert_eq!(
+        guard.inner.base.executed.borrow()[0],
+        DesktopAction::LaunchApp {
+            app_name: "notepad.exe".into(),
+        }
+    );
+
+    // Non-whitelisted alias is still blocked fail-closed.
+    let err = guard
+        .execute_guarded(
+            DesktopAction::LaunchApp {
+                app_name: "微信".into(),
+            },
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ComputerGuardError::ProtectedWindowBlocked { .. }));
 }

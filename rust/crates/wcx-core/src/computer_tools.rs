@@ -707,6 +707,7 @@ mod tests {
             screen_hash: "h-init".into(),
             elements,
             screenshot_path: PathBuf::from("dobs-1.png"),
+            window_rect: [0, 0, 1280, 800],
             timestamp_ms: 1_000,
         };
         let policy = ComputerPolicy::from_config(&cfg, &ws);
@@ -941,6 +942,7 @@ mod tests {
             screen_hash: "def".into(),
             elements,
             screenshot_path: PathBuf::from("dobs-big.png"),
+            window_rect: [0, 0, 1920, 1080],
             timestamp_ms: 1_000,
         };
         let formatted = format_desktop_observation(&obs);
@@ -982,6 +984,7 @@ mod tests {
             screen_hash: "def".into(),
             elements,
             screenshot_path: PathBuf::from("dobs-edit.png"),
+            window_rect: [0, 0, 1920, 1080],
             timestamp_ms: 1_000,
         };
         let formatted = format_desktop_observation(&obs);
@@ -1046,6 +1049,7 @@ mod tests {
             screen_hash: "def".into(),
             elements: Vec::new(),
             screenshot_path: PathBuf::from("dobs-bg.png"),
+            window_rect: [0, 0, 1920, 1080],
             timestamp_ms: 1_000,
         };
         let cfg = ComputerConfig {

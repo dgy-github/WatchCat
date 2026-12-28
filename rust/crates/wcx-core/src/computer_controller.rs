@@ -54,6 +54,19 @@ pub struct DesktopWindowSummary {
     pub minimized: bool,
 }
 
+/// Discovered Windows desktop application (Start Menu `.lnk`, Registry `App Paths`,
+/// or MSIX/UWP `Get-StartApps` entry).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InstalledAppEntry {
+    pub display_name: String,
+    pub process_name: String,
+    pub launch_target: String,
+    /// `"exe"` | `"app_id"` | `"uri"`
+    pub launch_kind: String,
+    /// `"start_menu"` | `"app_paths"` | `"start_apps"` | `"running"`
+    pub source: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DesktopObservation {
     pub observation_id: String,
@@ -64,6 +77,8 @@ pub struct DesktopObservation {
     pub screen_hash: String,
     pub elements: Vec<UiaElementRef>,
     pub screenshot_path: PathBuf,
+    #[serde(default)]
+    pub window_rect: [i32; 4],
     pub timestamp_ms: i64,
 }
 
@@ -499,6 +514,85 @@ impl ComputerPolicy {
         Ok(normalize_proc_name(trimmed))
     }
 
+    /// Validate a discovered [`InstalledAppEntry`] strictly against `allowed_processes`
+    /// and safe launch-target rules. For `"exe"` shortcuts, checks the REAL target `.exe`
+    /// filename rather than trusting `display_name`, blocking deceptive shortcuts.
+    pub fn check_resolved_app_launch(&self, entry: &InstalledAppEntry) -> Result<String, String> {
+        if self.allowed_processes.is_empty() {
+            return Err(
+                "launch_app requires a non-empty computer.allowed_processes whitelist".to_string(),
+            );
+        }
+        let target = entry.launch_target.trim();
+        if target.is_empty() {
+            return Err("resolved app launch_target is empty".to_string());
+        }
+        if target.chars().any(|c| {
+            matches!(
+                c,
+                '&' | '|' | ';' | '`' | '$' | '<' | '>' | '"' | '\'' | '\n' | '\r' | '\0'
+            )
+        }) {
+            return Err(format!("unsafe characters in launch_target '{target}'"));
+        }
+
+        let effective_proc = match entry.launch_kind.trim().to_ascii_lowercase().as_str() {
+            "exe" => {
+                if target.contains("..") {
+                    return Err(format!("path traversal rejected in launch_target '{target}'"));
+                }
+                if !target.to_ascii_lowercase().ends_with(".exe") {
+                    return Err(format!(
+                        "exe launch_target must end with .exe: '{target}'"
+                    ));
+                }
+                target
+                    .rsplit(['\\', '/'])
+                    .next()
+                    .unwrap_or(target)
+                    .to_string()
+            }
+            "app_id" => {
+                if !target
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '!' | '-' | '/' | '\\'))
+                {
+                    return Err(format!("unsafe characters in app_id '{target}'"));
+                }
+                let proc_hint = entry.process_name.trim();
+                if !proc_hint.is_empty() {
+                    proc_hint.to_string()
+                } else {
+                    infer_process_name_from_app_id(target)
+                        .ok_or_else(|| {
+                            format!("cannot verify process identity for app_id '{target}'")
+                        })?
+                        .to_string()
+                }
+            }
+            "uri" => {
+                let lower = target.to_ascii_lowercase();
+                if !lower.starts_with("msteams:") {
+                    return Err(format!("unsupported URI launch scheme: '{target}'"));
+                }
+                let proc_hint = entry.process_name.trim();
+                if proc_hint.is_empty() {
+                    "ms-teams.exe".to_string()
+                } else {
+                    proc_hint.to_string()
+                }
+            }
+            other => return Err(format!("unsupported launch_kind '{other}'")),
+        };
+
+        self.check_window_allowed(&effective_proc, &entry.display_name)?;
+        Ok(normalize_proc_name(&effective_proc))
+    }
+
+    pub fn is_installed_app_allowed(&self, entry: &InstalledAppEntry) -> bool {
+        self.check_resolved_app_launch(entry).is_ok()
+    }
+
     pub fn check_hotkey_allowed(keys: &[String]) -> Result<(), String> {
         if keys.is_empty() {
             return Err("hotkey must specify at least one key".to_string());
@@ -622,6 +716,119 @@ pub fn find_matching_window<'a>(
         .or_else(|| windows.iter().find(matches))
 }
 
+/// Expand common bilingual (Chinese/English) desktop application aliases so
+/// queries like `"微信"` match `WeChat.exe` and `"记事本"` matches `notepad.exe`.
+pub fn expand_app_query_aliases(query: &str) -> Vec<String> {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return Vec::new();
+    }
+    let groups: &[&[&str]] = &[
+        &["微信", "weixin", "wechat"],
+        &["飞书", "feishu", "lark"],
+        &["钉钉", "dingtalk"],
+        &["企业微信", "企微", "wxwork", "wecom"],
+        &["teams", "ms-teams", "msteams", "microsoft teams"],
+        &["记事本", "notepad"],
+        &["计算器", "calc", "calculator", "calculatorapp"],
+        &["截图", "截图工具", "snippingtool", "screensketch"],
+        &["画图", "mspaint", "paint"],
+        &["浏览器", "edge", "msedge", "microsoft edge"],
+        &["谷歌", "谷歌浏览器", "chrome", "google chrome"],
+        &["表格", "excel", "et", "wps表格"],
+        &["文档", "word", "winword", "wps", "wps文字"],
+        &["演示", "ppt", "powerpoint", "powerpnt", "wpp", "wps演示"],
+        &["邮件", "outlook", "olk"],
+        &["vscode", "vs code", "code", "visual studio code"],
+        &["资源管理器", "文件管理器", "explorer"],
+    ];
+    let mut out = vec![q.clone()];
+    for group in groups {
+        let hit = group.iter().any(|alias| {
+            let a = alias.to_lowercase();
+            q == a || q.contains(&a)
+        });
+        if hit {
+            for alias in *group {
+                let a = alias.to_lowercase();
+                if !out.contains(&a) {
+                    out.push(a);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Infer the actual Windows process executable name for well-known MSIX/UWP AppUserModelIDs.
+pub fn infer_process_name_from_app_id(app_id: &str) -> Option<&'static str> {
+    let lower = app_id.trim().to_ascii_lowercase();
+    if lower.starts_with("msteams") {
+        Some("ms-teams.exe")
+    } else if lower.starts_with("microsoft.windowscalculator") {
+        Some("CalculatorApp.exe")
+    } else if lower.starts_with("microsoft.screensketch") {
+        Some("SnippingTool.exe")
+    } else if lower.starts_with("microsoft.windowsnotepad") {
+        Some("Notepad.exe")
+    } else if lower.starts_with("microsoft.outlookforwindows") {
+        Some("olk.exe")
+    } else if lower.starts_with("microsoft.paint") {
+        Some("mspaint.exe")
+    } else {
+        None
+    }
+}
+
+/// Search and rank discovered installed applications against an optional bilingual query.
+pub fn find_installed_apps<'a>(
+    apps: &'a [InstalledAppEntry],
+    query: Option<&str>,
+    limit: usize,
+) -> Vec<&'a InstalledAppEntry> {
+    let Some(raw_q) = query.map(str::trim).filter(|s| !s.is_empty()) else {
+        let mut all: Vec<&InstalledAppEntry> = apps.iter().collect();
+        all.sort_by(|a, b| a.display_name.to_lowercase().cmp(&b.display_name.to_lowercase()));
+        all.truncate(limit);
+        return all;
+    };
+
+    let aliases = expand_app_query_aliases(raw_q);
+    let mut scored: Vec<(u32, &InstalledAppEntry)> = apps
+        .iter()
+        .filter_map(|app| {
+            let proc_norm = normalize_proc_name(&app.process_name);
+            let disp_lower = app.display_name.trim().to_lowercase();
+            let target_lower = app.launch_target.trim().to_lowercase();
+            let mut best = 0u32;
+            for alias in &aliases {
+                let alias_norm = normalize_proc_name(alias);
+                if !proc_norm.is_empty() && proc_norm == alias_norm {
+                    best = best.max(100);
+                } else if !disp_lower.is_empty() && disp_lower == *alias {
+                    best = best.max(90);
+                } else if (!proc_norm.is_empty() && proc_norm.starts_with(&alias_norm))
+                    || disp_lower.starts_with(alias.as_str())
+                {
+                    best = best.max(70);
+                } else if (!proc_norm.is_empty() && proc_norm.contains(&alias_norm))
+                    || disp_lower.contains(alias.as_str())
+                    || target_lower.contains(alias.as_str())
+                {
+                    best = best.max(40);
+                }
+            }
+            (best > 0).then_some((best, app))
+        })
+        .collect();
+
+    scored.sort_by(|(sa, a), (sb, b)| {
+        sb.cmp(sa)
+            .then_with(|| a.display_name.to_lowercase().cmp(&b.display_name.to_lowercase()))
+    });
+    scored.into_iter().take(limit).map(|(_, app)| app).collect()
+}
+
 pub fn compute_uia_tree_digest(
     hwnd: u64,
     process_name: &str,
@@ -737,6 +944,10 @@ pub trait ComputerController {
     fn quick_foreground_check(&self) -> Option<(u64, String, String)> {
         None
     }
+    /// Discover installed desktop applications (Start Menu, Registry App Paths, MSIX/UWP).
+    async fn discover_apps(&self) -> Result<Vec<InstalledAppEntry>, String> {
+        Ok(Vec::new())
+    }
 }
 
 pub struct GuardedComputerController<C: ComputerController, M: PhysicalInputMonitor> {
@@ -780,6 +991,10 @@ impl<C: ComputerController, M: PhysicalInputMonitor> GuardedComputerController<C
 
     pub fn quick_foreground_check_guarded(&self) -> Option<(u64, String, String)> {
         self.inner.quick_foreground_check()
+    }
+
+    pub async fn discover_apps_guarded(&self) -> Result<Vec<InstalledAppEntry>, String> {
+        self.inner.discover_apps().await
     }
 
     fn check_human_preemption(&self) -> Result<InputActivitySnapshot, ComputerGuardError> {
@@ -842,7 +1057,7 @@ impl<C: ComputerController, M: PhysicalInputMonitor> GuardedComputerController<C
 
     pub async fn execute_guarded(
         &self,
-        action: DesktopAction,
+        mut action: DesktopAction,
         approval: Option<&ActionApprovalToken>,
     ) -> Result<DesktopExecutionOutcome, ComputerGuardError> {
         // 1. Zero-latency physical input preemption check.
@@ -857,7 +1072,8 @@ impl<C: ComputerController, M: PhysicalInputMonitor> GuardedComputerController<C
             });
         }
 
-        // 3. Static secret & hotkey guards.
+        // 3. Static secret, hotkey, and app-launch guards.
+        let mut rewritten_launch_proc: Option<String> = None;
         match &action {
             DesktopAction::SetTextRef { text, .. } | DesktopAction::TypeText { text, .. } => {
                 if contains_sensitive_secret(text) {
@@ -875,13 +1091,57 @@ impl<C: ComputerController, M: PhysicalInputMonitor> GuardedComputerController<C
                 })?;
             }
             DesktopAction::LaunchApp { app_name } => {
-                self.policy.check_launch_app_allowed(app_name).map_err(|reason| {
-                    ComputerGuardError::ProtectedWindowBlocked {
+                if self.policy.allowed_processes.is_empty() {
+                    return Err(ComputerGuardError::ProtectedWindowBlocked {
                         process_name: app_name.clone(),
                         window_title: String::new(),
-                        reason,
+                        reason:
+                            "launch_app requires a non-empty computer.allowed_processes whitelist"
+                                .to_string(),
+                    });
+                }
+                if app_name.contains('/')
+                    || app_name.contains('\\')
+                    || app_name.contains("..")
+                    || app_name.chars().any(|c| {
+                        matches!(
+                            c,
+                            '&' | '|' | ';' | '`' | '$' | '<' | '>' | '"' | '\'' | '\n' | '\r' | '\0'
+                        )
+                    })
+                {
+                    return Err(ComputerGuardError::ProtectedWindowBlocked {
+                        process_name: app_name.clone(),
+                        window_title: String::new(),
+                        reason: format!("unsafe characters in app_name '{app_name}'"),
+                    });
+                }
+                if let Err(direct_err) = self.policy.check_launch_app_allowed(app_name) {
+                    let apps = self.inner.discover_apps().await.unwrap_or_default();
+                    let resolved = find_installed_apps(&apps, Some(app_name), 10)
+                        .into_iter()
+                        .find(|entry| self.policy.check_resolved_app_launch(entry).is_ok())
+                        .cloned();
+                    if let Some(entry) = resolved {
+                        let canonical_proc = if !entry.process_name.trim().is_empty() {
+                            entry.process_name
+                        } else {
+                            entry
+                                .launch_target
+                                .rsplit(['\\', '/'])
+                                .next()
+                                .unwrap_or(app_name)
+                                .to_string()
+                        };
+                        rewritten_launch_proc = Some(canonical_proc);
+                    } else {
+                        return Err(ComputerGuardError::ProtectedWindowBlocked {
+                            process_name: app_name.clone(),
+                            window_title: String::new(),
+                            reason: direct_err,
+                        });
                     }
-                })?;
+                }
             }
             DesktopAction::FocusWindow { hwnd } => {
                 if let Ok(windows) = self.inner.list_windows() {
@@ -897,6 +1157,11 @@ impl<C: ComputerController, M: PhysicalInputMonitor> GuardedComputerController<C
                 }
             }
             _ => {}
+        }
+        if let Some(canonical_proc) = rewritten_launch_proc {
+            action = DesktopAction::LaunchApp {
+                app_name: canonical_proc,
+            };
         }
 
         // 4. Observation binding, focus check, exact-call approval & live pre-flight re-observe.
@@ -1087,6 +1352,7 @@ impl<C: ComputerController, M: PhysicalInputMonitor> GuardedComputerController<C
                 screen_hash: String::new(),
                 elements: Vec::new(),
                 screenshot_path: PathBuf::new(),
+                window_rect: [0, 0, 0, 0],
                 timestamp_ms: now_epoch_ms(),
             })
         };
@@ -1314,12 +1580,108 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
         } else {
           [System.IO.File]::WriteAllBytes($shot, [byte[]]@())
         }
-        Write-JsonLine @{ ok = $true; elements = @($items) }
+        Write-JsonLine @{ ok = $true; elements = @($items); window_rect = @([int]$capX, [int]$capY, [int]($capX + $capW), [int]($capY + $capH)) }
       }
       "focus_window" {
         $hwndPtr = [IntPtr]::new([int64]$req.hwnd)
         Focus-Hwnd $hwndPtr
         Start-Sleep -Milliseconds 300
+        Write-JsonLine @{ ok = $true }
+      }
+      "discover_apps" {
+        $apps = New-Object System.Collections.ArrayList
+        $seen = @{}
+        $skipName = "uninstall|卸载|readme|help|license|setup|update|更新|修复"
+        function Add-AppEntry($name, $procName, $target, $kind, $src) {
+          if ([string]::IsNullOrWhiteSpace($name) -or [string]::IsNullOrWhiteSpace($target)) { return }
+          $key = ($procName.ToLowerInvariant() + "|" + $target.ToLowerInvariant())
+          if ($seen.ContainsKey($key)) { return }
+          $seen[$key] = $true
+          [void]$apps.Add([pscustomobject]@{
+            display_name = $name.Trim()
+            process_name = $procName.Trim()
+            launch_target = $target.Trim()
+            launch_kind = $kind
+            source = $src
+          })
+        }
+        $regPaths = @(
+          "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\*",
+          "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\*"
+        )
+        foreach ($rp in $regPaths) {
+          try {
+            Get-ItemProperty -Path $rp -ErrorAction SilentlyContinue | ForEach-Object {
+              if ($apps.Count -ge 400) { return }
+              $exePath = [string]$_.'(default)'
+              if ([string]::IsNullOrWhiteSpace($exePath)) { return }
+              $exePath = $exePath.Trim('"').Trim()
+              if (-not $exePath.ToLowerInvariant().EndsWith(".exe")) { return }
+              if (-not (Test-Path -LiteralPath $exePath)) { return }
+              $leaf = [System.IO.Path]::GetFileName($exePath)
+              $disp = [System.IO.Path]::GetFileNameWithoutExtension($leaf)
+              Add-AppEntry $disp $leaf $exePath "exe" "app_paths"
+            }
+          } catch {}
+        }
+        $wsh = $null
+        try { $wsh = New-Object -ComObject WScript.Shell } catch {}
+        $menuRoots = @(
+          (Join-Path $env:ProgramData "Microsoft\Windows\Start Menu\Programs"),
+          (Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs")
+        )
+        if ($null -ne $wsh) {
+          foreach ($root in $menuRoots) {
+            if ([string]::IsNullOrWhiteSpace($root) -or -not (Test-Path -LiteralPath $root)) { continue }
+            try {
+              Get-ChildItem -LiteralPath $root -Filter "*.lnk" -Recurse -ErrorAction SilentlyContinue | ForEach-Object {
+                if ($apps.Count -ge 400) { return }
+                $baseName = $_.BaseName
+                if ($baseName -match $skipName) { return }
+                try {
+                  $sc = $wsh.CreateShortcut($_.FullName)
+                  $tgt = ([string]$sc.TargetPath).Trim()
+                  if ([string]::IsNullOrWhiteSpace($tgt)) { return }
+                  if (-not $tgt.ToLowerInvariant().EndsWith(".exe")) { return }
+                  if (-not (Test-Path -LiteralPath $tgt)) { return }
+                  $leaf = [System.IO.Path]::GetFileName($tgt)
+                  Add-AppEntry $baseName $leaf $tgt "exe" "start_menu"
+                } catch {}
+              }
+            } catch {}
+          }
+        }
+        try {
+          Get-StartApps -ErrorAction SilentlyContinue | ForEach-Object {
+            if ($apps.Count -ge 400) { return }
+            $nm = [string]$_.Name
+            $aid = [string]$_.AppID
+            if ([string]::IsNullOrWhiteSpace($nm) -or [string]::IsNullOrWhiteSpace($aid)) { return }
+            if ($nm -match $skipName) { return }
+            $pn = ""
+            $aidLow = $aid.ToLowerInvariant()
+            if ($aidLow.StartsWith("msteams")) { $pn = "ms-teams.exe" }
+            elseif ($aidLow.StartsWith("microsoft.windowscalculator")) { $pn = "CalculatorApp.exe" }
+            elseif ($aidLow.StartsWith("microsoft.screensketch")) { $pn = "SnippingTool.exe" }
+            elseif ($aidLow.StartsWith("microsoft.windowsnotepad")) { $pn = "Notepad.exe" }
+            elseif ($aidLow.StartsWith("microsoft.outlookforwindows")) { $pn = "olk.exe" }
+            elseif ($aidLow.StartsWith("microsoft.paint")) { $pn = "mspaint.exe" }
+            elseif ($aidLow.EndsWith(".exe")) { $pn = [System.IO.Path]::GetFileName($aid) }
+            Add-AppEntry $nm $pn $aid "app_id" "start_apps"
+          }
+        } catch {}
+        Write-JsonLine @{ ok = $true; apps = @($apps) }
+      }
+      "launch_resolved" {
+        $kind = [string]$req.launch_kind
+        $target = [string]$req.target
+        switch ($kind) {
+          "exe" { Start-Process -FilePath $target }
+          "app_id" { Start-Process -FilePath "explorer.exe" -ArgumentList ("shell:AppsFolder\" + $target) }
+          "uri" { Start-Process $target }
+          default { throw "unsupported launch_kind: $kind" }
+        }
+        Start-Sleep -Milliseconds 600
         Write-JsonLine @{ ok = $true }
       }
       "launch_app" {
@@ -1697,6 +2059,10 @@ impl WindowsComputerController {
             }
             _ => Vec::new(),
         };
+        let window_rect: [i32; 4] = resp
+            .get("window_rect")
+            .and_then(|v| serde_json::from_value::<[i32; 4]>(v.clone()).ok())
+            .unwrap_or([0, 0, 0, 0]);
         let uia_tree_digest =
             compute_uia_tree_digest(hwnd, &process_name, &window_title, &elements);
         let screen_bytes = std::fs::read(&shot_path).unwrap_or_default();
@@ -1713,6 +2079,7 @@ impl WindowsComputerController {
             screen_hash,
             elements,
             screenshot_path: shot_path,
+            window_rect,
             timestamp_ms: now_epoch_ms(),
         })
     }
@@ -1805,6 +2172,47 @@ impl ComputerController for WindowsComputerController {
         }
     }
 
+    async fn discover_apps(&self) -> Result<Vec<InstalledAppEntry>, String> {
+        #[cfg(windows)]
+        {
+            use std::sync::{Mutex, OnceLock};
+            use std::time::Instant;
+
+            const CACHE_TTL: Duration = Duration::from_secs(300);
+            static APP_CACHE: OnceLock<Mutex<Option<(Instant, Vec<InstalledAppEntry>)>>> =
+                OnceLock::new();
+            let cell = APP_CACHE.get_or_init(|| Mutex::new(None));
+            if let Ok(guard) = cell.lock() {
+                if let Some((at, ref cached)) = *guard {
+                    if at.elapsed() < CACHE_TTL {
+                        return Ok(cached.clone());
+                    }
+                }
+            }
+            let resp = send_uia_worker_request(serde_json::json!({ "op": "discover_apps" })).await?;
+            let apps: Vec<InstalledAppEntry> = match resp.get("apps") {
+                Some(serde_json::Value::Array(arr)) => {
+                    serde_json::from_value(serde_json::Value::Array(arr.clone()))
+                        .unwrap_or_default()
+                }
+                Some(obj @ serde_json::Value::Object(_)) => {
+                    serde_json::from_value::<InstalledAppEntry>(obj.clone())
+                        .map(|e| vec![e])
+                        .unwrap_or_default()
+                }
+                _ => Vec::new(),
+            };
+            if let Ok(mut guard) = cell.lock() {
+                *guard = Some((Instant::now(), apps.clone()));
+            }
+            Ok(apps)
+        }
+        #[cfg(not(windows))]
+        {
+            Ok(Vec::new())
+        }
+    }
+
     async fn execute(&self, action: DesktopAction) -> Result<DesktopObservation, String> {
         #[cfg(windows)]
         {
@@ -1817,16 +2225,47 @@ impl ComputerController for WindowsComputerController {
                         return self.focus_hwnd_and_observe(matched.hwnd).await;
                     }
                 }
-                send_uia_worker_request(serde_json::json!({
-                    "op": "launch_app",
-                    "app_name": app_name,
-                }))
-                .await?;
-                let target_hwnd = self
-                    .list_windows()
-                    .ok()
-                    .and_then(|wins| find_matching_window(&wins, Some(app_name), None).map(|w| w.hwnd));
-                return self.observe(target_hwnd).await;
+                let discovered = self.discover_apps().await.unwrap_or_default();
+                let resolved = find_installed_apps(&discovered, Some(app_name), 10)
+                    .into_iter()
+                    .find(|entry| self.policy.check_resolved_app_launch(entry).is_ok())
+                    .cloned();
+                let match_proc = resolved
+                    .as_ref()
+                    .map(|e| e.process_name.as_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(app_name.as_str())
+                    .to_string();
+                if let Some(entry) = resolved {
+                    send_uia_worker_request(serde_json::json!({
+                        "op": "launch_resolved",
+                        "launch_kind": entry.launch_kind,
+                        "target": entry.launch_target,
+                    }))
+                    .await?;
+                } else {
+                    send_uia_worker_request(serde_json::json!({
+                        "op": "launch_app",
+                        "app_name": app_name,
+                    }))
+                    .await?;
+                }
+                let mut found_hwnd = None;
+                for _ in 0..8 {
+                    if let Ok(wins) = self.list_windows() {
+                        if let Some(w) = find_matching_window(&wins, Some(&match_proc), None)
+                            .or_else(|| find_matching_window(&wins, Some(app_name), None))
+                        {
+                            found_hwnd = Some(w.hwnd);
+                            break;
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                }
+                if let Some(hwnd) = found_hwnd {
+                    return self.focus_hwnd_and_observe(hwnd).await;
+                }
+                return self.observe(None).await;
             }
 
             let target_hwnd = action.expected_hwnd().unwrap_or(0);
