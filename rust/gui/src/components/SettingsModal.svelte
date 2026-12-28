@@ -8,6 +8,7 @@
     AgentMailSettings,
     BrowserSettings,
     ComputerSettings,
+    FeishuSettings,
   } from "../lib/settings-controller.svelte";
   type Settings = {
     context_capacity_model: string;
@@ -52,6 +53,7 @@
     agent_mail: AgentMailSettings;
     browser: BrowserSettings;
     computer: ComputerSettings;
+    feishu: FeishuSettings;
   };
   type CatalogModel = {
     provider_id: string;
@@ -206,7 +208,7 @@
     { id: "general", icon: "⌘", label: "通用", detail: "模型与运行限制" },
     { id: "models", icon: "◇", label: "模型与费用", detail: "厂商目录和计价" },
     { id: "connection", icon: "⌁", label: "连接与媒体", detail: "接口、密钥和视觉" },
-    { id: "automation", icon: "⚡", label: "远程与操控", detail: "邮箱、浏览器与桌面" },
+    { id: "automation", icon: "⚡", label: "远程与操控", detail: "邮箱、飞书、浏览器与桌面" },
     { id: "skills", icon: "✦", label: "Skills", detail: "技能凭据与就绪状态" },
     { id: "context", icon: "☷", label: "上下文", detail: "压缩和保留策略" },
     { id: "plugins", icon: "▦", label: "插件", detail: "能力与运行诊断" },
@@ -337,6 +339,7 @@
               bind:agentMail={settings.agent_mail}
               bind:browser={settings.browser}
               bind:computer={settings.computer}
+              bind:feishu={settings.feishu}
             />
           {:else if activeSection === "context"}
             <section class="settings-page"><div class="settings-page-head"><h3>上下文</h3><p>控制长会话何时压缩，以及压缩时保留多少近期信息。</p></div>

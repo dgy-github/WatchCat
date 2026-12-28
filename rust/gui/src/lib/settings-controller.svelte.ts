@@ -44,6 +44,14 @@ export type ComputerSettings = {
   require_approval: boolean;
 };
 
+export type FeishuSettings = {
+  enabled: boolean;
+  allowed_open_ids: string[];
+  allow_group_mentions: boolean;
+  send_screenshots: boolean;
+  cli_bin: string;
+};
+
 export type Settings = {
   model: string; base_url: string; vl_model: string; vl_base_url: string; sandbox_mode: string;
   approval_policy: string; reasoning_effort: string; max_iterations: number; max_tool_calls: number;
@@ -63,6 +71,7 @@ export type Settings = {
   agent_mail: AgentMailSettings;
   browser: BrowserSettings;
   computer: ComputerSettings;
+  feishu: FeishuSettings;
 };
 export type ConfigLocation = { config_path: string; config_dir: string };
 export type CatalogModel = {
@@ -289,6 +298,14 @@ export class SettingsController {
       updates["computer.physical_preempt_ms"] = String(Number(computer.physical_preempt_ms) || 2000);
       updates["computer.action_timeout_ms"] = String(Number(computer.action_timeout_ms) || 15000);
       updates["computer.require_approval"] = String(Boolean(computer.require_approval));
+    }
+    const feishu = settings.feishu;
+    if (feishu) {
+      updates["feishu.enabled"] = String(Boolean(feishu.enabled));
+      updates["feishu.allowed_open_ids"] = joinCsv(feishu.allowed_open_ids);
+      updates["feishu.allow_group_mentions"] = String(Boolean(feishu.allow_group_mentions));
+      updates["feishu.send_screenshots"] = String(Boolean(feishu.send_screenshots));
+      updates["feishu.cli_bin"] = (feishu.cli_bin ?? "").trim();
     }
     if (this.apiKeyInput.trim()) updates.api_key = this.apiKeyInput.trim();
     if (this.deepseekApiKeyInput.trim()) updates.deepseek_api_key = this.deepseekApiKeyInput.trim();

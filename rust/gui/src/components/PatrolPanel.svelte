@@ -251,6 +251,87 @@
       {/if}
     </section>
 
+    <section class="patrol-card patrol-mail-card" aria-label="飞书通道连接状态与收发摘要">
+      <div class="patrol-card-head">
+        <div>
+          <strong>飞书实时 IM 通道与收发摘要</strong>
+          <small>
+            {#if connectors.feishuStatus}
+              {connectors.feishuStatus.botAppName || connectors.feishuStatus.appId || "lark-cli WebSocket 实时长连接"} ·
+              {connectors.feishuStatus.allowGroupMentions ? "允许群聊@" : "仅限私聊"} ·
+              {connectors.feishuStatus.sendScreenshots ? "自动附图" : "纯文本回复"}
+            {:else}
+              正在读取飞书通道状态…
+            {/if}
+          </small>
+        </div>
+        <div class="patrol-mail-badges">
+          {#if connectors.feishuStatus}
+            <span class={`inbox-status st-${mailStateTone(connectors.feishuStatus.connectionState)}`}>
+              {mailStateLabel(connectors.feishuStatus.connectionState)}
+            </span>
+          {/if}
+          <button
+            class="plain"
+            onclick={() => void connectors.refreshFeishuStatus()}
+            disabled={connectors.feishuStatusLoading}
+          >
+            {connectors.feishuStatusLoading ? "检测中…" : "检测连接"}
+          </button>
+        </div>
+      </div>
+
+      {#if connectors.feishuStatus}
+        {@const fs = connectors.feishuStatus}
+        <p class="patrol-mail-detail">{fs.connectionDetail}</p>
+        {#if fs.allowedOpenIdsCount > 0}
+          <div class="patrol-mail-recent">
+            <span>白名单 {fs.allowedOpenIdsCount} 个：<code>{fs.allowedOpenIdsPreview.join(", ")}</code></span>
+            {#if fs.brand}<span>环境：{fs.brand}</span>{/if}
+          </div>
+        {/if}
+        <div class="patrol-mail-stats" role="group" aria-label="飞书通道收发统计">
+          <div class="patrol-mail-stat">
+            <span>已接入指令</span>
+            <strong>{fs.totalAdmitted}</strong>
+            <small>已去重 {fs.seenMessagesCount}</small>
+          </div>
+          <div class="patrol-mail-stat">
+            <span>已回复消息</span>
+            <strong>{fs.totalRepliesSent}</strong>
+            <small>关联会话 {fs.trackedChatsCount}</small>
+          </div>
+          <div class="patrol-mail-stat">
+            <span>安全拦截</span>
+            <strong>{fs.totalRejectedSecurity}</strong>
+            <small>白名单/群聊门禁</small>
+          </div>
+          <button
+            type="button"
+            class="patrol-mail-stat patrol-mail-stat-btn"
+            onclick={openInbox}
+            disabled={fs.pendingInboxDraftsCount === 0}
+          >
+            <span>待审草稿</span>
+            <strong>{fs.pendingInboxDraftsCount}</strong>
+            <small>已结算 {fs.totalDraftsResolved}</small>
+          </button>
+        </div>
+        <div class="patrol-mail-recent">
+          <span>最近活动：{connectors.formatTime(fs.lastActivityMs)}</span>
+          {#if fs.lastSender || fs.lastTextPreview}
+            <span>
+              最近消息：<code>{fs.lastSender || "未知"}</code>
+              {#if fs.lastTextPreview} · {fs.lastTextPreview}{/if}
+            </span>
+          {/if}
+        </div>
+        {#if fs.lastError}
+          <div class="patrol-conn-error">最近异常：{fs.lastError}</div>
+        {/if}
+      {/if}
+    </section>
+
     <section class="patrol-card" aria-label="当前会话唤醒策略配置">
       <div class="patrol-card-head">
         <div>

@@ -92,10 +92,42 @@ export type AgentMailStatusView = {
   lastError: string | null;
 };
 
+export type FeishuStatusView = {
+  enabled: boolean;
+  cliBin: string;
+  allowedOpenIdsCount: number;
+  allowedOpenIdsPreview: string[];
+  allowGroupMentions: boolean;
+  sendScreenshots: boolean;
+  connectionState: "disabled" | "ready" | "needs_auth" | "missing_config" | "error" | string;
+  connectionDetail: string;
+  cliInstalled: boolean;
+  brand: string | null;
+  appId: string | null;
+  botAppName: string | null;
+  botReady: boolean;
+  userName: string | null;
+  userOpenId: string | null;
+  lastActivityMs: number;
+  seenMessagesCount: number;
+  trackedChatsCount: number;
+  trackedDraftsCount: number;
+  pendingInboxDraftsCount: number;
+  totalAdmitted: number;
+  totalRejectedSecurity: number;
+  totalRepliesSent: number;
+  totalDraftsResolved: number;
+  lastSender: string | null;
+  lastTextPreview: string | null;
+  lastError: string | null;
+};
+
 export class ConnectorController {
   items = $state<ConnectorStatusView[]>([]);
   mailStatus = $state<AgentMailStatusView | null>(null);
   mailStatusLoading = $state(false);
+  feishuStatus = $state<FeishuStatusView | null>(null);
+  feishuStatusLoading = $state(false);
   busy = $state(false);
 
   formKind = $state<ConnectorKind>("file_watch");
@@ -139,6 +171,8 @@ export class ConnectorController {
     this.items = [];
     this.mailStatus = null;
     this.mailStatusLoading = false;
+    this.feishuStatus = null;
+    this.feishuStatusLoading = false;
     this.editingId = "";
   };
 
@@ -148,6 +182,7 @@ export class ConnectorController {
     if (!workspace) {
       this.items = [];
       this.mailStatus = null;
+      this.feishuStatus = null;
       return;
     }
     const list = await invoke<ConnectorStatusView[]>("connectors_list", {
@@ -166,6 +201,37 @@ export class ConnectorController {
       }
     } catch {
       /* keep connector list usable even if mail status probe fails */
+    }
+    try {
+      const status = await invoke<FeishuStatusView>("feishu_status", {
+        expectedWorkspace: workspace,
+        probeCli: false,
+      });
+      if (generation === this.loadGeneration) {
+        this.feishuStatus = status;
+      }
+    } catch {
+      /* keep connector list usable even if feishu status probe fails */
+    }
+  };
+
+  refreshFeishuStatus = async (): Promise<void> => {
+    const workspace = this.workspace();
+    if (!workspace || this.feishuStatusLoading) return;
+    const generation = this.loadGeneration;
+    this.feishuStatusLoading = true;
+    try {
+      const status = await invoke<FeishuStatusView>("feishu_status", {
+        expectedWorkspace: workspace,
+        probeCli: true,
+      });
+      if (generation === this.loadGeneration) {
+        this.feishuStatus = status;
+      }
+    } catch (error) {
+      this.notify(`检测飞书通道连接失败：${error}`);
+    } finally {
+      this.feishuStatusLoading = false;
     }
   };
 

@@ -3,16 +3,19 @@
     AgentMailSettings,
     BrowserSettings,
     ComputerSettings,
+    FeishuSettings,
   } from "../lib/settings-controller.svelte";
 
   let {
     agentMail = $bindable(),
     browser = $bindable(),
     computer = $bindable(),
+    feishu = $bindable(),
   }: {
     agentMail: AgentMailSettings;
     browser: BrowserSettings;
     computer: ComputerSettings;
+    feishu: FeishuSettings;
   } = $props();
 
   const PRESET_ENDPOINTS: Record<
@@ -66,6 +69,11 @@
       ? "启用 Agent Mail 时必须填写代理邮箱地址。"
       : "",
   );
+  const feishuOpenIdsError = $derived(
+    touched.feishu_open_ids && feishu.enabled && feishu.allowed_open_ids.length === 0
+      ? "启用飞书通道时至少需要填写一个允许的用户 open_id。"
+      : "",
+  );
   const cdpUrlError = $derived(
     touched.cdp_url && (browser.enabled || browser.cdp_url.trim()) && !isLoopbackHttpUrl(browser.cdp_url)
       ? "CDP 地址仅限本机回环地址（http://127.0.0.1、localhost 或 [::1]）。"
@@ -87,7 +95,7 @@
 <section class="settings-page" aria-labelledby="automation-heading">
   <div class="settings-page-head">
     <h3 id="automation-heading">远程与操控</h3>
-    <p>配置 Agent Mail 远程邮箱、受控浏览器（CDP）与桌面操控（Windows UIA）。默认均处于关闭状态。</p>
+    <p>配置 Agent Mail 远程邮箱、飞书实时 IM 通道、受控浏览器（CDP）与桌面操控（Windows UIA）。默认均处于关闭状态。</p>
   </div>
 
   <!-- 1. Agent Mail -->
@@ -255,7 +263,83 @@
     </div>
   </fieldset>
 
-  <!-- 2. Browser Use -->
+  <!-- 2. Feishu Real-Time IM -->
+  <fieldset class="settings-card settings-fieldset">
+    <legend class="settings-card-title">
+      <strong>Feishu 飞书实时 IM 通道（lark-cli）</strong>
+      <small>通过本地 lark-cli WebSocket 长连接实时收发指令，零公网端口，严格校验 open_id 白名单（区分大小写）</small>
+    </legend>
+
+    <div class="settings-row settings-switch-row">
+      <label for="feishu-enabled">
+        <strong>启用飞书实时通道</strong>
+        <small>启用前需完成 lark-cli 应用配置并填写至少一个允许的用户 open_id</small>
+      </label>
+      <input id="feishu-enabled" name="feishu_enabled" type="checkbox" bind:checked={feishu.enabled} />
+    </div>
+
+    <div class="settings-row">
+      <label for="feishu-open-ids">
+        <strong>允许的用户 open_id 白名单</strong>
+        <small id="feishu-open-ids-hint">多个 open_id 用逗号或换行分隔；区分大小写，名单外直接丢弃</small>
+      </label>
+      <div class="field-stack">
+        <textarea
+          id="feishu-open-ids"
+          name="feishu_allowed_open_ids"
+          rows="2"
+          autocorrect="off"
+          autocapitalize="none"
+          spellcheck="false"
+          aria-describedby={feishuOpenIdsError ? "feishu-open-ids-hint feishu-open-ids-error" : "feishu-open-ids-hint"}
+          aria-invalid={feishuOpenIdsError ? "true" : undefined}
+          placeholder="ou_xxxxxxxxxxxxxxxx"
+          value={toCsv(feishu.allowed_open_ids)}
+          oninput={(e) => {
+            feishu.allowed_open_ids = fromCsv(e.currentTarget.value);
+            clearTouched("feishu_open_ids");
+          }}
+          onblur={() => markTouched("feishu_open_ids")}
+        ></textarea>
+        {#if feishuOpenIdsError}<span id="feishu-open-ids-error" class="field-error" role="alert">{feishuOpenIdsError}</span>{/if}
+      </div>
+    </div>
+
+    <div class="settings-row settings-switch-row">
+      <label for="feishu-group-mentions">
+        <strong>允许群聊 @机器人 唤醒</strong>
+        <small>默认关闭：仅响应白名单用户的私聊消息；开启后群聊仍须 @机器人</small>
+      </label>
+      <input id="feishu-group-mentions" name="feishu_allow_group_mentions" type="checkbox" bind:checked={feishu.allow_group_mentions} />
+    </div>
+
+    <div class="settings-row settings-switch-row">
+      <label for="feishu-screenshots">
+        <strong>自动回传截图证据</strong>
+        <small>执行 Browser / Computer 操作后自动附带截图结果消息</small>
+      </label>
+      <input id="feishu-screenshots" name="feishu_send_screenshots" type="checkbox" bind:checked={feishu.send_screenshots} />
+    </div>
+
+    <div class="settings-row">
+      <label for="feishu-cli-bin">
+        <strong>lark-cli 路径（可选）</strong>
+        <small>留空自动使用系统 PATH 中的 lark-cli</small>
+      </label>
+      <input
+        id="feishu-cli-bin"
+        name="feishu_cli_bin"
+        type="text"
+        autocorrect="off"
+        autocapitalize="none"
+        spellcheck="false"
+        placeholder="留空自动使用系统 PATH 中的 lark-cli"
+        bind:value={feishu.cli_bin}
+      />
+    </div>
+  </fieldset>
+
+  <!-- 3. Browser Use -->
   <fieldset class="settings-card settings-fieldset">
     <legend class="settings-card-title">
       <strong>Browser Use 受控浏览器（CDP）</strong>
@@ -353,7 +437,7 @@
     </div>
   </fieldset>
 
-  <!-- 3. Computer Use -->
+  <!-- 4. Computer Use -->
   <fieldset class="settings-card settings-fieldset">
     <legend class="settings-card-title">
       <strong>Computer Use 桌面操控（Windows UIA）</strong>

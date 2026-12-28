@@ -1632,6 +1632,7 @@ pub struct Settings {
     agent_mail: wcx_config::AgentMailConfig,
     browser: wcx_config::BrowserConfig,
     computer: wcx_config::ComputerConfig,
+    feishu: wcx_config::FeishuConfig,
 }
 
 fn settings_from_config(cfg: &Config) -> Settings {
@@ -1701,6 +1702,7 @@ fn settings_from_config(cfg: &Config) -> Settings {
         agent_mail: cfg.agent_mail.clone(),
         browser: cfg.browser.clone(),
         computer: cfg.computer.clone(),
+        feishu: cfg.feishu.clone(),
     }
 }
 
@@ -1917,6 +1919,9 @@ fn validate_automation_setting_updates(updates: &HashMap<String, String>) -> Res
         "browser.enabled",
         "computer.enabled",
         "computer.require_approval",
+        "feishu.enabled",
+        "feishu.allow_group_mentions",
+        "feishu.send_screenshots",
     ] {
         if let Some(raw) = updates.get(key) {
             if !matches!(raw.trim(), "true" | "false") {
@@ -1985,6 +1990,17 @@ fn validate_automation_setting_updates(updates: &HashMap<String, String>) -> Res
         }
     } else if updates.get("browser.enabled").map(String::as_str) == Some("true") {
         return Err("启用 Browser Use 时必须填写本机回环 cdp_url".into());
+    }
+    if updates.get("feishu.enabled").map(String::as_str) == Some("true") {
+        let has_open_id = updates.get("feishu.allowed_open_ids").is_some_and(|s| {
+            s.split([',', '\n', '\r'])
+                .any(|item| !item.trim().is_empty())
+        });
+        if !has_open_id {
+            return Err(
+                "启用飞书通道时至少需要一个允许的飞书用户 open_id (allowed_open_ids)".into(),
+            );
+        }
     }
     Ok(())
 }
@@ -4503,6 +4519,321 @@ async fn agent_mail_status(
     .map_err(|error| format!("读取 Agent Mail 状态失败：{error}"))?
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct FeishuStatusView {
+    enabled: bool,
+    cli_bin: String,
+    allowed_open_ids_count: usize,
+    allowed_open_ids_preview: Vec<String>,
+    allow_group_mentions: bool,
+    send_screenshots: bool,
+    connection_state: String,
+    connection_detail: String,
+    cli_installed: bool,
+    brand: Option<String>,
+    app_id: Option<String>,
+    bot_app_name: Option<String>,
+    bot_ready: bool,
+    user_name: Option<String>,
+    user_open_id: Option<String>,
+    last_activity_ms: i64,
+    seen_messages_count: usize,
+    tracked_chats_count: usize,
+    tracked_drafts_count: usize,
+    pending_inbox_drafts_count: usize,
+    total_admitted: u64,
+    total_rejected_security: u64,
+    total_replies_sent: u64,
+    total_drafts_resolved: u64,
+    last_sender: Option<String>,
+    last_text_preview: Option<String>,
+    last_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct LarkCliProbeResult {
+    cli_installed: bool,
+    brand: Option<String>,
+    app_id: Option<String>,
+    bot_app_name: Option<String>,
+    bot_ready: bool,
+    user_name: Option<String>,
+    user_open_id: Option<String>,
+    error: Option<String>,
+}
+
+fn resolve_gui_lark_cli_bin(cfg: &wcx_config::FeishuConfig) -> String {
+    if let Some(env_bin) = std::env::var("WATCHCAT_LARK_CLI_BIN")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        return env_bin;
+    }
+    if !cfg.cli_bin.trim().is_empty() {
+        return cfg.cli_bin.trim().to_string();
+    }
+    if cfg!(windows) {
+        "lark-cli.cmd".to_string()
+    } else {
+        "lark-cli".to_string()
+    }
+}
+
+fn parse_lark_auth_status_json(raw: &str) -> LarkCliProbeResult {
+    let parsed: serde_json::Value = match serde_json::from_str(raw.trim()) {
+        Ok(val) => val,
+        Err(err) => {
+            return LarkCliProbeResult {
+                cli_installed: true,
+                error: Some(format!("解析 lark-cli auth status 输出失败：{err}")),
+                ..Default::default()
+            };
+        }
+    };
+    if parsed.get("ok").and_then(serde_json::Value::as_bool) == Some(false) {
+        let msg = parsed
+            .pointer("/error/message")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("lark-cli 返回未授权或配置异常");
+        return LarkCliProbeResult {
+            cli_installed: true,
+            error: Some(msg.to_string()),
+            ..Default::default()
+        };
+    }
+    let brand = parsed
+        .get("brand")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let app_id = parsed
+        .get("appId")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let bot_app_name = parsed
+        .pointer("/identities/bot/appName")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let bot_status = parsed
+        .pointer("/identities/bot/status")
+        .and_then(serde_json::Value::as_str);
+    let bot_available = parsed
+        .pointer("/identities/bot/available")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let bot_verified = parsed
+        .pointer("/identities/bot/verified")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let bot_ready = bot_status == Some("ready") || (bot_available && bot_verified);
+    let user_name = parsed
+        .pointer("/identities/user/userName")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let user_open_id = parsed
+        .pointer("/identities/user/openId")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let error = if bot_ready {
+        None
+    } else {
+        parsed
+            .pointer("/identities/bot/message")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+    LarkCliProbeResult {
+        cli_installed: true,
+        brand,
+        app_id,
+        bot_app_name,
+        bot_ready,
+        user_name,
+        user_open_id,
+        error,
+    }
+}
+
+fn probe_lark_cli_identity(cfg: &wcx_config::FeishuConfig) -> LarkCliProbeResult {
+    let cli_bin = resolve_gui_lark_cli_bin(cfg);
+    let output = match std::process::Command::new(&cli_bin)
+        .args(["auth", "status", "--json", "--verify"])
+        .env("LARKSUITE_CLI_NO_UPDATE_NOTIFIER", "1")
+        .env("LARKSUITE_CLI_NO_SKILLS_NOTIFIER", "1")
+        .output()
+    {
+        Ok(out) => out,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return LarkCliProbeResult {
+                cli_installed: false,
+                error: Some(format!("未找到 {cli_bin}")),
+                ..Default::default()
+            };
+        }
+        Err(err) => {
+            return LarkCliProbeResult {
+                cli_installed: false,
+                error: Some(format!("调用 {cli_bin} 失败：{err}")),
+                ..Default::default()
+            };
+        }
+    };
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    if !stdout.trim().is_empty() {
+        return parse_lark_auth_status_json(&stdout);
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let snippet: String = stderr.trim().chars().take(120).collect();
+    LarkCliProbeResult {
+        cli_installed: true,
+        error: Some(if snippet.is_empty() {
+            "lark-cli auth status 未返回有效输出".to_string()
+        } else {
+            snippet
+        }),
+        ..Default::default()
+    }
+}
+
+fn collect_feishu_status(
+    workspace: &Path,
+    cfg: &wcx_config::FeishuConfig,
+    probe_live_cli: bool,
+) -> FeishuStatusView {
+    let state = wcx_core::load_feishu_state(workspace);
+    let pending_inbox_drafts_count = wcx_core::list_pending_inbox_draft_summaries(workspace).len();
+    let allowed_clean: Vec<String> = cfg
+        .allowed_open_ids
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let allowed_open_ids_count = allowed_clean.len();
+    let allowed_open_ids_preview = allowed_clean.into_iter().take(3).collect();
+
+    let probe = if probe_live_cli {
+        probe_lark_cli_identity(cfg)
+    } else {
+        LarkCliProbeResult::default()
+    };
+
+    let (connection_state, connection_detail) = if !cfg.enabled {
+        (
+            "disabled".to_string(),
+            "未启用（请在 设置 → 远程与操控 中开启飞书通道）".to_string(),
+        )
+    } else if allowed_open_ids_count == 0 {
+        (
+            "missing_config".to_string(),
+            "缺少允许的飞书用户 open_id 白名单配置".to_string(),
+        )
+    } else if !probe_live_cli {
+        if let Some(err) = &state.last_error {
+            ("error".to_string(), format!("最近运行异常：{err}"))
+        } else {
+            (
+                "ready".to_string(),
+                "已配置 lark-cli 飞书实时监听（点击“检测连接”核验 Bot 凭据）".to_string(),
+            )
+        }
+    } else if !probe.cli_installed {
+        (
+            "error".to_string(),
+            probe
+                .error
+                .clone()
+                .unwrap_or_else(|| "未检测到本机 lark-cli".to_string()),
+        )
+    } else if probe.bot_ready {
+        let name = probe
+            .bot_app_name
+            .as_deref()
+            .or(probe.app_id.as_deref())
+            .unwrap_or("Bot");
+        let label = match probe.brand.as_deref() {
+            Some(b) if !b.is_empty() => format!("{name} · {b}"),
+            _ => name.to_string(),
+        };
+        (
+            "ready".to_string(),
+            format!("Bot 已就绪（{label}）· WebSocket 长连接可用"),
+        )
+    } else {
+        (
+            "needs_auth".to_string(),
+            probe
+                .error
+                .clone()
+                .unwrap_or_else(|| "请先执行 lark-cli config init 完成飞书应用配置".to_string()),
+        )
+    };
+
+    FeishuStatusView {
+        enabled: cfg.enabled,
+        cli_bin: cfg.cli_bin.clone(),
+        allowed_open_ids_count,
+        allowed_open_ids_preview,
+        allow_group_mentions: cfg.allow_group_mentions,
+        send_screenshots: cfg.send_screenshots,
+        connection_state,
+        connection_detail,
+        cli_installed: probe.cli_installed,
+        brand: probe.brand,
+        app_id: probe.app_id,
+        bot_app_name: probe.bot_app_name,
+        bot_ready: probe.bot_ready,
+        user_name: probe.user_name,
+        user_open_id: probe.user_open_id,
+        last_activity_ms: state.last_activity_ms,
+        seen_messages_count: state.seen_message_ids.len(),
+        tracked_chats_count: state.chat_to_thread.len(),
+        tracked_drafts_count: state.message_to_draft.len(),
+        pending_inbox_drafts_count,
+        total_admitted: state.total_admitted,
+        total_rejected_security: state.total_rejected_security,
+        total_replies_sent: state.total_replies_sent,
+        total_drafts_resolved: state.total_drafts_resolved,
+        last_sender: state.last_sender,
+        last_text_preview: state.last_text_preview,
+        last_error: state.last_error,
+    }
+}
+
+#[tauri::command]
+async fn feishu_status(
+    expected_workspace: Option<String>,
+    probe_cli: Option<bool>,
+    state: tauri::State<'_, AppState>,
+) -> Result<FeishuStatusView, String> {
+    let workspace = with_optional_workspace_snapshot(&state, expected_workspace.as_deref(), |ws| {
+        Ok(ws.to_path_buf())
+    })?;
+    let probe = probe_cli.unwrap_or(false);
+    tokio::task::spawn_blocking(move || {
+        let cfg = load_config(Overrides {
+            workspace: Some(workspace.clone()),
+            ..Default::default()
+        })
+        .map_err(|e| e.to_string())?;
+        Ok(collect_feishu_status(&workspace, &cfg.feishu, probe))
+    })
+    .await
+    .map_err(|error| format!("读取飞书通道状态失败：{error}"))?
+}
+
 fn configured_workspace() -> Result<(Config, PathBuf), String> {
     let cfg = load_config(Overrides {
         workspace: std::env::current_dir().ok(),
@@ -5903,6 +6234,7 @@ pub fn run() {
             connector_remove,
             connectors_poll_now,
             agent_mail_status,
+            feishu_status,
             open_memory_file,
             get_workspace,
         ])
@@ -6179,6 +6511,10 @@ mod tests {
         assert_eq!(settings.browser.cdp_url, "http://127.0.0.1:9222");
         assert!(!settings.computer.enabled);
         assert!(settings.computer.require_approval);
+        assert!(!settings.feishu.enabled);
+        assert!(!settings.feishu.allow_group_mentions);
+        assert!(settings.feishu.send_screenshots);
+        assert!(settings.feishu.allowed_open_ids.is_empty());
     }
 
     #[test]
@@ -6232,6 +6568,27 @@ mod tests {
         assert!(
             persisted_agently.contains("agently_cli"),
             "{persisted_agently}"
+        );
+
+        let bad_feishu = HashMap::from([
+            ("feishu.enabled".into(), "true".into()),
+            ("feishu.allowed_open_ids".into(), "  ,  ".into()),
+        ]);
+        assert!(persist_validated_settings(&bad_feishu, &path).is_err());
+
+        let valid_feishu = HashMap::from([
+            ("feishu.enabled".into(), "true".into()),
+            ("feishu.allowed_open_ids".into(), "ou_AbC123, ou_XyZ789".into()),
+            ("feishu.allow_group_mentions".into(), "true".into()),
+            ("feishu.send_screenshots".into(), "false".into()),
+            ("feishu.cli_bin".into(), "".into()),
+        ]);
+        persist_validated_settings(&valid_feishu, &path).unwrap();
+        let persisted_feishu = fs::read_to_string(&path).unwrap();
+        assert!(persisted_feishu.contains("[feishu]"), "{persisted_feishu}");
+        assert!(
+            persisted_feishu.contains("\"ou_AbC123\""),
+            "feishu open_id case must be preserved: {persisted_feishu}"
         );
         let _ = fs::remove_dir_all(root);
     }
@@ -6295,6 +6652,104 @@ mod tests {
             collect_agent_mail_status(&root, &missing_cfg, false).connection_state,
             "missing_config"
         );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn collect_feishu_status_reports_disabled_missing_ready_and_parses_probe_json() {
+        let root = unique_test_dir("feishu-status-summary");
+        fs::create_dir_all(root.join(".wcx").join("inbox")).unwrap();
+        let mut state = wcx_core::FeishuState::default();
+        state.record_seen_message("om_1");
+        state.total_admitted = 7;
+        state.total_rejected_security = 1;
+        state.total_replies_sent = 6;
+        state.total_drafts_resolved = 2;
+        state.last_activity_ms = 1_798_190_000_000;
+        state.last_sender = Some("ou_AbC123".into());
+        state.last_text_preview = Some("看看 Teams 最新消息".into());
+        wcx_core::save_feishu_state(&root, &state).unwrap();
+        fs::write(
+            root.join(".wcx").join("inbox").join("drf_feishu_1.json"),
+            serde_json::json!({
+                "draftId": "drf_feishu_1",
+                "channel": "feishu",
+                "title": "飞书待审草稿",
+                "body": "草稿正文内容",
+                "status": "pending_review",
+                "createdAtMs": 1_798_190_000_000_i64
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let disabled = collect_feishu_status(&root, &wcx_config::FeishuConfig::default(), false);
+        assert_eq!(disabled.connection_state, "disabled");
+        assert_eq!(disabled.pending_inbox_drafts_count, 1);
+
+        let missing_cfg = wcx_config::FeishuConfig {
+            enabled: true,
+            ..wcx_config::FeishuConfig::default()
+        };
+        assert_eq!(
+            collect_feishu_status(&root, &missing_cfg, false).connection_state,
+            "missing_config"
+        );
+
+        let ready_cfg = wcx_config::FeishuConfig {
+            enabled: true,
+            allowed_open_ids: vec!["ou_AbC123".into()],
+            ..wcx_config::FeishuConfig::default()
+        };
+        let status = collect_feishu_status(&root, &ready_cfg, false);
+        assert_eq!(status.connection_state, "ready");
+        assert_eq!(status.total_admitted, 7);
+        assert_eq!(status.total_rejected_security, 1);
+        assert_eq!(status.total_replies_sent, 6);
+        assert_eq!(status.total_drafts_resolved, 2);
+        assert_eq!(status.seen_messages_count, 1);
+        assert_eq!(status.pending_inbox_drafts_count, 1);
+        assert_eq!(status.last_sender.as_deref(), Some("ou_AbC123"));
+        assert_eq!(status.last_text_preview.as_deref(), Some("看看 Teams 最新消息"));
+
+        state.last_error = Some("websocket disconnected".into());
+        wcx_core::save_feishu_state(&root, &state).unwrap();
+        let err_status = collect_feishu_status(&root, &ready_cfg, false);
+        assert_eq!(err_status.connection_state, "error");
+        assert!(err_status.connection_detail.contains("websocket disconnected"));
+
+        let live_json = r#"{
+            "appId": "cli_test123",
+            "brand": "feishu",
+            "identities": {
+                "bot": {
+                    "status": "ready",
+                    "available": true,
+                    "verified": true,
+                    "message": "Bot identity: ready",
+                    "appName": "WatchCat Bot"
+                },
+                "user": {
+                    "openId": "ou_AbC123",
+                    "userName": "测试用户"
+                }
+            }
+        }"#;
+        let ok_probe = parse_lark_auth_status_json(live_json);
+        assert!(ok_probe.cli_installed);
+        assert!(ok_probe.bot_ready);
+        assert_eq!(ok_probe.brand.as_deref(), Some("feishu"));
+        assert_eq!(ok_probe.app_id.as_deref(), Some("cli_test123"));
+        assert_eq!(ok_probe.bot_app_name.as_deref(), Some("WatchCat Bot"));
+        assert_eq!(ok_probe.user_name.as_deref(), Some("测试用户"));
+        assert_eq!(ok_probe.user_open_id.as_deref(), Some("ou_AbC123"));
+
+        let err_json = r#"{"ok": false, "error": {"message": "not configured"}}"#;
+        let err_probe = parse_lark_auth_status_json(err_json);
+        assert!(err_probe.cli_installed);
+        assert!(!err_probe.bot_ready);
+        assert_eq!(err_probe.error.as_deref(), Some("not configured"));
+
         let _ = fs::remove_dir_all(root);
     }
 
